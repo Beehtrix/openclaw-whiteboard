@@ -3,7 +3,7 @@
 > The complete internal specification (feasibility research, work-item tracking, test
 > records) stays in the private environment; this is the public summary.
 >
-> 繁體中文版見 [DESIGN.md](DESIGN.md)。
+> **Languages:** [English](DESIGN.en.md) · [繁體中文](DESIGN.md)
 
 ## 1. Core Design Principles
 
@@ -52,6 +52,51 @@ The same element `id` is treated as the same element, so writes are upserts. Whe
   those headers itself
 - The token file is not loaded wholesale from `~/.env`, avoiding dumping every API key into an
   externally reachable HTTP service
+
+## 4.1 Bilingual Interface
+
+The user-facing surface is **Traditional Chinese by default**, with an **in-app language
+switcher** in the top bar that toggles to English:
+
+- The frontend keeps a two-dictionary catalog (`I18N["zh-TW"]`, `I18N["en"]`) and a
+  `t(key, vars)` accessor that interpolates `{name}` placeholders and falls back to the
+  Traditional Chinese entry when a key is missing from the English dictionary
+- The selected language is persisted per browser under the `wb.lang` key in `localStorage`;
+  an absent or unknown value resolves to `zh-TW`
+- Backend error responses follow the same rule: the primary field is always Traditional
+  Chinese (`detail` for HTTP errors, `error` for JSON bodies) and the English variant travels
+  alongside in `detail_en` / `error_en`. The frontend prefers the `_en` field when the active
+  language is English and falls back to the Chinese field otherwise
+- Source code, comments and API documentation are English; only user-facing strings are
+  bilingual
+
+### Language Rule for Persisted Values
+
+**Persisted data values stay purely Traditional Chinese**; the display layer localises
+them:
+
+- "Persisted data values" are the values written into `data/board_state.json`,
+  `data/board_topology.json`, `data/jobs.json` and the other data files: element texts,
+  the elements a template generates, section titles, the welcome box text, job titles and
+  the upload error messages
+- These values must **not** be written as one mixed "Chinese / English" string:
+  `board_state.json` is forwarded to Jira / Redmine, and a mixed string changes the data
+  format and makes the board content of the downstream system read as Chinese-English
+  soup
+- The English counterpart always travels in a **twin field** (`error` / `error_en`,
+  `detail` / `detail_en`, `name` / `name_en`) or in the **frontend dictionary** (`I18N`),
+  and the display layer picks the one that matches the active language
+- Example: the template element text in `templates.py` is "優勢" (not
+  "優勢 / Strengths"); the template **names and descriptions** are not persisted board
+  content, so they ship as the twin fields `name` / `name_en` and `desc` / `desc_en`,
+  and the frontend selects one with `pickMsg()`
+- The English deliverable (`scripts/wb_build_canvas.py --lang en`) translates the
+  **untouched default texts of the template elements** in the display layer: the
+  mapping table `TEMPLATE_DEFAULT_TEXT_EN` only applies to the elements whose id starts
+  with the template prefix (`tpl_`), so a text that a user wrote is kept verbatim. A
+  board that never received a template is therefore never translated
+- The keyword haystack of the deliverable carries the type labels of **both** languages,
+  so a reader can filter with the wording of either language
 
 ## 5. File Responsibilities
 

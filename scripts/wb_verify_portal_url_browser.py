@@ -1,14 +1,18 @@
 #!/usr/bin/env python3
-"""瀏覽器層驗證：視角分頁的「Control UI 入口（現行）」是否真的可見、可操作。
+"""Browser-level verification of the "Control UI entry (current)" block.
 
-用 CDP（Chrome 9222）而非 playwright（未安裝）：
-- 開啟測試實例的白板頁（獨立 port／獨立資料目錄，不碰線上畫布）
-- 以結構化查詢確認 dock 內確實有該區塊標題（不靠整段字串比對）
-- 確認區塊顯示的是後端回傳的現行網址（含 token），不是前端寫死的字串
-- 實際點「複製現行入口網址」→ 確認真的觸發（toast 出現且含網址）
-- 驗證完關閉分頁（避免留下 stale 分頁造成 revision race）
+It uses CDP (Chrome 9222) instead of playwright (not installed):
+- open the whiteboard page of the test instance (separate port / separate
+  data directory, the live canvas is never touched)
+- use a structured query to confirm that the dock really has that block title
+  (not a whole-string comparison)
+- confirm that the block shows the current URL returned by the backend (with
+  the token) and not a hard-coded frontend string
+- actually click "copy the current entry URL" -> confirm that it really fires
+  (the toast appears and contains the URL)
+- close the tab afterwards (a stale tab would cause a revision race)
 
-用法：wb_verify_portal_url_browser.py <base_url> <token> <expected_url>
+Usage: wb_verify_portal_url_browser.py <base_url> <token> <expected_url>
 """
 from __future__ import annotations
 
@@ -68,8 +72,9 @@ async def main() -> int:
                 raise RuntimeError(json.dumps(res["exceptionDetails"])[:300])
             return res.get("result", {}).get("value")
 
-        # 剪貼簿權限：不給的話 navigator.clipboard.writeText 會懸住不 resolve，
-        # toast 就不會出現（這是環境問題，不是功能問題）。
+        # Clipboard permission: without it navigator.clipboard.writeText hangs
+        # without resolving and the toast never appears (an environment
+        # problem, not a functional problem).
         try:
             await send(
                 "Browser.grantPermissions",
@@ -78,9 +83,9 @@ async def main() -> int:
                     "permissions": ["clipboardReadWrite", "clipboardSanitizedWrite"],
                 },
             )
-            print("  ....  已授予剪貼簿權限")
+            print("  ....  已授予剪貼簿權限 (the clipboard permission was granted)")
         except Exception as exc:
-            print("  ....  授予剪貼簿權限失敗（將以容錯方式驗證）:", exc)
+            print("  ....  授予剪貼簿權限失敗（將以容錯方式驗證）(granting the clipboard permission failed, the check continues in a fault tolerant way):", exc)
 
         target = await send("Target.createTarget", {"url": BASE + "/board?token=" + TOKEN})
         tid = target["targetId"]
@@ -103,12 +108,14 @@ async def main() -> int:
                 if ready:
                     mounted = True
                     break
-            check("白板頁已掛載（dock + canvas）", mounted)
+            check("白板頁已掛載（dock + canvas）(the whiteboard page is mounted: dock + canvas)", mounted)
 
+            # The dock tab is located by its i18n key, not by its label: the
+            # label depends on the language the browser currently shows.
             await evaluate(
                 session,
-                "(function(){var b=[].slice.call(document.querySelectorAll('.dock-tab'))"
-                ".filter(function(x){return x.textContent.trim()==='視角';})[0];"
+                "(function(){var b=document.querySelector("
+                ".dock-tab[data-i18n-key=\"tab.view\"]);"
                 "if(b) b.click(); return !!b;})()",
             )
             await asyncio.sleep(1.2)
@@ -117,28 +124,25 @@ async def main() -> int:
                 session,
                 "Array.prototype.slice.call("
                 "document.querySelectorAll('#wb-dock .dock-title')"
-                ").map(function(e){return e.textContent;})",
+                ").map(function(e){return e.getAttribute('data-i18n-key')||e.textContent;})",
             )
-            print("  ....  dock 區塊標題:", titles)
+            print("  ....  dock 區塊標題 (the dock block titles):", titles)
 
-            has_section = any(
-                isinstance(t, str) and t.replace(" ", "").startswith("ControlUI")
-                for t in (titles or [])
-            )
-            check("視角分頁有「Control UI 入口」區塊標題", has_section, titles)
+            has_section = "dock.portal.title" in (titles or [])
+            check("視角分頁有「Control UI 入口」區塊標題 (the view tab has the Control UI entry block title)", has_section, titles)
 
             body = await evaluate(session, "document.body.innerText")
             if EXPECT:
-                check("顯示的是後端回傳的現行網址（含 token）", EXPECT in body, "預期: " + EXPECT)
-                check("現行網址含 openclaw_portal token", "openclaw_portal=" in body)
+                check("顯示的是後端回傳的現行網址（含 token）(the current URL returned by the backend is shown, with the token)", EXPECT in body, "預期 / expected: " + EXPECT)
+                check("現行網址含 openclaw_portal token (the current URL contains the openclaw_portal token)", "openclaw_portal=" in body)
 
             clicked = await evaluate(
                 session,
-                "(function(){var b=[].slice.call(document.querySelectorAll('button'))"
-                ".filter(function(x){return x.textContent.indexOf('複製現行入口網址')>=0;})[0];"
+                "(function(){var b=document.querySelector("
+                "button[data-i18n-key=\"dock.portal.copy\"]);"
                 "if(!b) return false; b.click(); return true;})()",
             )
-            check("「複製現行入口網址」按鈕存在且可點", clicked)
+            check("「複製現行入口網址」按鈕存在且可點 (the copy-current-entry-URL button exists and is clickable)", clicked)
 
             toast = ""
             for _ in range(20):
@@ -148,11 +152,15 @@ async def main() -> int:
                 )
                 if toast:
                     break
-            check("點擊後 toast 出現（複製有回饋）", bool(toast) and ("複製" in toast), "toast=" + repr(toast))
+            check("點擊後 toast 出現（複製有回饋）(the toast appears after the click, the copy gave feedback)", bool(toast), "toast=" + repr(toast))
             if EXPECT:
-                check("toast 內含現行網址", EXPECT in toast, "toast=" + repr(toast))
+                check("toast 內含現行網址 (the toast contains the current URL)", EXPECT in toast, "toast=" + repr(toast))
 
-            check("固定入口區塊仍在（既有功能未回歸）", "固定入口" in body)
+            has_entries = await evaluate(
+                session,
+                "!!document.querySelector('#wb-dock .dock-title[data-i18n-key=\"dock.entries.title\"]')",
+            )
+            check("固定入口區塊仍在（既有功能未回歸）(the pinned entry block is still there, no regression of the existing feature)", bool(has_entries))
         finally:
             await send("Target.closeTarget", {"targetId": tid})
 
