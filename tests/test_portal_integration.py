@@ -25,7 +25,7 @@ import server  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
 AUTH = {"Authorization": "Bearer unit-test-token"}
-PROXY_HEADERS = {"x-forwarded-host": "rasp-ubuntu.ts.net", "x-forwarded-proto": "https"}
+PROXY_HEADERS = {"x-forwarded-host": "example-host.ts.net", "x-forwarded-proto": "https"}
 
 
 def _patch_paths(monkeypatch, tmp_path):

@@ -2,7 +2,7 @@
 set -u
 cd "$(dirname "$0")/.."
 DATA=/tmp/wb_test_data
-EXPECT="https://rasp-ubuntu.tailee0c44.ts.net:33355/board?openclaw_portal=e2etesttoken0123456789abcdef"
+EXPECT="https://example-host.ts.net:33355/board?openclaw_portal=e2etesttoken0123456789abcdef"
 
 rm -rf $DATA
 mkdir -p $DATA
