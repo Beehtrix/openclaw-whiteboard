@@ -1,0 +1,17 @@
+# Runtime data (contains user instructions and whiteboard content)
+data/
+venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Local env / secrets
+*.env
+.env
+whiteboard.env
+
+# OS / editor
+.DS_Store
+*.swp
+.idea/
+.vscode/

@@ -1,0 +1,2791 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+<!-- 部署者可自訂固定入口，例如：區網:192.168.1.10,Tailscale:100.64.0.1 -->
+<meta name="whiteboard-entries" content="" />
+<title>OpenClaw 互動白板</title>
+<script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+<script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+<script src="https://unpkg.com/@excalidraw/excalidraw@0.17.6/dist/excalidraw.production.min.js"></script>
+<style>
+:root {
+  --bar-h: 3.75rem;
+  --surface: #ffffff;
+  --line: #dee2e6;
+  --text: #1e1e1e;
+  --muted: #495057;
+  --accent: #1971c2;
+  --danger: #c92a2a;
+  --ok: #2f9e44;
+  --warn: #f08c00;
+}
+* { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; overflow: hidden; }
+body {
+  font-family: system-ui, -apple-system, "Noto Sans TC", sans-serif;
+  color: var(--text);
+  background: #f8f9fa;
+  overflow-wrap: break-word;
+}
+#root { height: 100%; }
+
+/* 三列 grid：頂列（我的 topbar）／中列（Excalidraw 原生 UI + 畫布）／底列（指令列）。
+
+   舊版把 .canvas-host 設成 position:absolute; inset:0，再用 position:fixed 的
+   topbar 與 composer 疊在畫布上 —— Excalidraw 的工具列（左上）、畫布選單（右上）
+   與縮放列（左下）全部被這兩條固定列蓋住，使用者只看到一片空白畫布。
+   改成 grid 後，Excalidraw 的容器拿到「扣除上下列後」的確定高度，
+   原生 UI 完整可見且可互動。 */
+.app {
+  position: relative;
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr) auto;
+  width: 100%; height: 100%;
+}
+.canvas-host { position: relative; inset: auto; min-block-size: 0; }
+
+/* 固定列：單列、低於 12% viewport */
+.topbar {
+  position: relative;
+  z-index: 20;
+  display: flex;
+  align-items: center;
+  gap: .5rem;
+  min-block-size: var(--bar-h);
+  padding: .4rem .75rem;
+  padding-top: max(.4rem, env(safe-area-inset-top, 0px));
+  padding-left: max(.75rem, env(safe-area-inset-left, 0px));
+  padding-right: max(.75rem, env(safe-area-inset-right, 0px));
+  background: color-mix(in srgb, var(--surface) 92%, transparent);
+  backdrop-filter: blur(8px);
+  border-block-end: 1px solid var(--line);
+}
+.status {
+  display: inline-flex; align-items: center; gap: .4rem;
+  font-size: .8rem; color: var(--muted);
+  min-inline-size: 0;
+}
+.status-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dot { inline-size: .55rem; block-size: .55rem; border-radius: 50%; background: var(--ok); flex: none; }
+.dot.busy { background: var(--warn); animation: pulse 1.1s ease-in-out infinite; }
+.dot.error { background: var(--danger); }
+@keyframes pulse { 0%,100% { opacity: 1 } 50% { opacity: .25 } }
+@media (prefers-reduced-motion: reduce) { .dot.busy { animation: none } }
+
+.btn {
+  display: inline-flex; align-items: center; justify-content: center; gap: .35rem;
+  min-block-size: 24px; min-inline-size: 24px;
+  padding: .3rem .7rem;
+  font-size: .8rem; font-weight: 600;
+  color: var(--text);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  cursor: pointer;
+}
+.btn:hover { background: #f1f3f5; }
+.btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+.btn.primary:hover { background: #1864ab; }
+.btn.ghost { background: transparent; }
+.btn.danger { color: var(--danger); }
+.spacer { flex: 1 1 auto; }
+
+/* 更多選單：popover（Rule 3） */
+[popover] {
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface);
+  padding: .3rem;
+  min-inline-size: 12rem;
+  box-shadow: 0 6px 24px rgba(0,0,0,.12);
+}
+[popover]:is(:popover-open, .\:popover-open) { display: block; }
+#more-menu { margin: 0; inset: auto; position: fixed; top: 3.4rem; right: .75rem; }
+#more-menu ul { list-style: none; margin: 0; padding: 0; }
+#more-menu li button {
+  display: block; inline-size: 100%;
+  padding: .45rem .6rem;
+  font: inherit; font-size: .85rem; text-align: start;
+  background: none; border: 0; border-radius: 6px; cursor: pointer;
+}
+#more-menu li button:hover { background: #f1f3f5; }
+
+/* 底部指令列：頁面區域（非 overlay），永遠可互動 */
+.composer {
+  position: relative;
+  z-index: 20;
+  display: flex; flex-direction: column; gap: .4rem;
+  padding: .5rem .75rem;
+  padding-bottom: max(.5rem, env(safe-area-inset-bottom, 0px));
+  padding-left: max(.75rem, env(safe-area-inset-left, 0px));
+  padding-right: max(.75rem, env(safe-area-inset-right, 0px));
+  background: color-mix(in srgb, var(--surface) 94%, transparent);
+  backdrop-filter: blur(8px);
+  border-block-start: 1px solid var(--line);
+}
+.composer-inner {
+  display: flex; align-items: center; gap: .5rem;
+  inline-size: 100%; max-inline-size: 56rem; margin-inline: auto;
+}
+.chip {
+  display: inline-flex; align-items: center;
+  padding: .2rem .5rem; border-radius: 999px;
+  background: #e9ecef; color: var(--muted);
+  font-size: .72rem; font-family: ui-monospace, SFMono-Regular, monospace;
+  white-space: nowrap; flex: none;
+}
+.composer input[type="text"] {
+  flex: 1 1 auto; min-inline-size: 0;
+  min-block-size: 24px; padding: .4rem .5rem;
+  font-size: .85rem;
+  border: 0; background: transparent; outline: none;
+}
+.composer input[type="text"]:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 6px; }
+.queue-row {
+  display: flex; align-items: center; gap: .5rem;
+  inline-size: 100%; max-inline-size: 56rem; margin-inline: auto;
+  padding: .3rem .5rem; border-radius: 8px;
+  background: #f1f3f5; font-size: .78rem; color: var(--muted);
+}
+
+/* 衝突提示 */
+.banner {
+  position: fixed; z-index: 25;
+  inset-block-start: calc(var(--bar-h) + .5rem); inset-inline: 50%;
+  transform: translateX(-50%);
+  display: flex; align-items: center; gap: .6rem;
+  padding: .5rem .8rem; border-radius: 10px;
+  background: #fff3bf; border: 1px solid #f08c00; color: #7c4a03;
+  font-size: .82rem; box-shadow: 0 6px 20px rgba(0,0,0,.12);
+}
+
+/* toast */
+#toast {
+  margin: 0; inset: auto auto 4.5rem .75rem;
+  font-size: .82rem; color: var(--text);
+}
+
+/* 確認對話框：原生 dialog */
+dialog {
+  border: 1px solid var(--line); border-radius: 12px;
+  padding: 1.2rem; max-inline-size: 24rem;
+  box-shadow: 0 10px 40px rgba(0,0,0,.2);
+}
+dialog:modal { overscroll-behavior: contain; }
+dialog::backdrop { overflow: hidden; overscroll-behavior: contain; background: rgba(0,0,0,.35); }
+dialog h2 { margin: 0 0 .6rem; font-size: 1rem; text-wrap: balance; }
+dialog p { margin: 0 0 1rem; font-size: .85rem; color: var(--muted); text-wrap: pretty; }
+.dialog-actions { display: flex; justify-content: flex-end; gap: .5rem; }
+
+/* 觸控目標 */
+@media (pointer: coarse) {
+  :root { --target-size: 44px; }
+  .btn { min-block-size: 44px; min-inline-size: 44px; }
+  .composer input[type="text"] { min-block-size: 44px; }
+}
+@media (pointer: fine) {
+  :root { --target-size: 24px; }
+}
+
+/* 讓焦點元素不被底部列遮蔽 */
+html { scroll-padding-bottom: calc(var(--bar-h) + env(safe-area-inset-bottom, 0px)); }
+
+/* ─────────────────────────────────────────────────────────────
+   右側功能面板（Module 1／4／5／6）
+   以 grid 欄位實作，面板開啟時畫布自動縮小，不覆蓋畫布。
+   ───────────────────────────────────────────────────────────── */
+.app { grid-template-columns: minmax(0, 1fr) 0; }
+.app.dock-open { grid-template-columns: minmax(0, 1fr) 22rem; }
+.topbar { grid-column: 1 / -1; }
+.canvas-host { grid-column: 1; grid-row: 2; }
+.composer { grid-column: 1 / -1; }
+
+.dock {
+  grid-column: 2; grid-row: 2;
+  display: flex; flex-direction: column;
+  min-inline-size: 0; overflow: hidden;
+  border-inline-start: 1px solid var(--line);
+  background: var(--surface);
+}
+.app:not(.dock-open) .dock { border-inline-start: 0; }
+.dock-tabs {
+  display: flex; flex-wrap: wrap; gap: .15rem;
+  padding: .4rem .4rem 0;
+  border-block-end: 1px solid var(--line);
+}
+.dock-tab {
+  padding: .35rem .6rem;
+  font: inherit; font-size: .78rem; font-weight: 600;
+  color: var(--muted); background: none; border: 0;
+  border-block-end: 2px solid transparent; cursor: pointer;
+}
+.dock-tab:hover { color: var(--text); background: #f1f3f5; }
+.dock-tab[aria-selected="true"] { color: var(--accent); border-block-end-color: var(--accent); }
+.dock-body { flex: 1 1 auto; overflow-y: auto; padding: .6rem; }
+.dock-section { margin-block-end: 1rem; }
+.dock-title {
+  margin: 0 0 .4rem; font-size: .72rem; font-weight: 700;
+  letter-spacing: .04em; color: var(--muted); text-transform: uppercase;
+}
+.dock-row { display: flex; flex-wrap: wrap; gap: .35rem; margin-block-end: .4rem; }
+.dock-note { margin: .3rem 0 0; font-size: .74rem; color: var(--muted); line-height: 1.5; }
+.dock-label { display: block; font-size: .74rem; color: var(--muted); margin-block-end: .2rem; }
+.dock-input {
+  inline-size: 100%; min-block-size: 26px; padding: .3rem .45rem;
+  font: inherit; font-size: .8rem;
+  border: 1px solid var(--line); border-radius: 6px; background: #fff; color: var(--text);
+}
+.dock-input:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.dock-textarea { min-block-size: 64px; resize: vertical; }
+
+/* 範本卡片 */
+.tpl-grid { display: grid; grid-template-columns: 1fr 1fr; gap: .4rem; }
+.tpl-card {
+  display: flex; flex-direction: column; gap: .15rem;
+  padding: .5rem; text-align: start;
+  border: 1px solid var(--line); border-radius: 8px;
+  background: #fff; cursor: pointer; font: inherit;
+}
+.tpl-card:hover { border-color: var(--accent); background: #f0f7ff; }
+.tpl-card:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.tpl-emoji { font-size: 1.15rem; }
+.tpl-name { font-size: .8rem; font-weight: 700; color: var(--text); }
+.tpl-desc { font-size: .7rem; color: var(--muted); }
+
+/* 版本時間軸 */
+.snap-item {
+  display: flex; align-items: center; gap: .4rem;
+  padding: .4rem .1rem; border-block-end: 1px solid #f1f3f5;
+  font-size: .76rem;
+}
+.snap-meta { flex: 1 1 auto; min-inline-size: 0; }
+.snap-name { font-family: ui-monospace, SFMono-Regular, monospace; }
+.snap-sub { color: var(--muted); font-size: .7rem; }
+
+/* 討論串 */
+.thread {
+  padding: .5rem; margin-block-end: .45rem;
+  border: 1px solid var(--line); border-radius: 8px; background: #fff;
+}
+.thread.resolved { opacity: .62; background: #f8f9fa; }
+.thread-head { display: flex; align-items: baseline; gap: .35rem; }
+.thread-title { font-size: .82rem; font-weight: 700; flex: 1 1 auto; }
+.thread-body { margin: .25rem 0; font-size: .78rem; white-space: pre-wrap; }
+.thread-meta { font-size: .68rem; color: var(--muted); }
+.chip-mini {
+  display: inline-flex; align-items: center; padding: .05rem .35rem;
+  border-radius: 999px; background: #e7f5ff; color: #1864ab;
+  font-size: .68rem; font-family: ui-monospace, monospace;
+}
+.reactions { display: flex; flex-wrap: wrap; gap: .2rem; margin-block: .3rem; }
+.react-btn {
+  padding: .1rem .35rem; font-size: .72rem;
+  border: 1px solid var(--line); border-radius: 999px; background: #fff; cursor: pointer;
+}
+.react-btn:hover { border-color: var(--accent); }
+.react-btn.on { background: #fff3bf; border-color: #f08c00; }
+.vote-row { display: flex; flex-wrap: wrap; gap: .25rem; margin-block: .3rem; }
+.vote-btn { padding: .2rem .45rem; font-size: .74rem; border: 1px solid var(--line); border-radius: 6px; background: #fff; cursor: pointer; }
+.vote-btn:hover { border-color: var(--accent); }
+.timer-pill {
+  display: inline-flex; align-items: center; gap: .25rem;
+  padding: .1rem .4rem; border-radius: 999px;
+  background: #fff3bf; color: #7c4a03; font-size: .7rem; font-variant-numeric: tabular-nums;
+}
+.thread-replies { margin: .3rem 0 0; padding-inline-start: .7rem; border-inline-start: 2px solid #e9ecef; }
+.thread-reply { font-size: .74rem; margin-block-end: .2rem; }
+
+/* 畫布覆蓋層：評論釘選 + 協作游標 */
+.overlay-layer {
+  position: absolute; inset: 0; pointer-events: none; z-index: 10; overflow: hidden;
+}
+.comment-pin {
+  position: absolute; transform: translate(-50%, -50%);
+  inline-size: 22px; block-size: 22px; border-radius: 50%;
+  display: flex; align-items: center; justify-content: center;
+  font-size: .7rem; font-weight: 700; color: #fff;
+  background: var(--accent); border: 2px solid #fff;
+  box-shadow: 0 2px 6px rgba(0,0,0,.25);
+  pointer-events: auto; cursor: pointer;
+}
+.comment-pin.resolved { background: #868e96; }
+.comment-pin.active { background: var(--danger); }
+.peer-cursor { position: absolute; transform: translate(-2px, -2px); pointer-events: none; }
+.peer-cursor svg { display: block; filter: drop-shadow(0 1px 2px rgba(0,0,0,.3)); }
+.peer-name {
+  position: absolute; inset-block-start: 16px; inset-inline-start: 12px;
+  padding: .05rem .35rem; border-radius: 4px;
+  font-size: .68rem; color: #fff; white-space: nowrap;
+  /* pointer-events 會被繼承：覆蓋層是 none，因此這裡必須顯式開啟，
+     否則「點擊使用者名稱跟隨其視角」永遠收不到事件。 */
+  pointer-events: auto; cursor: pointer;
+}
+.peer-name:hover { outline: 2px solid #fff; }
+
+/* 小地圖（Excalidraw 0.17 內建無此功能，自製） */
+.minimap {
+  position: absolute; inset-block-end: .75rem; inset-inline-end: .75rem;
+  inline-size: 190px; block-size: 130px;
+  border: 1px solid var(--line); border-radius: 8px;
+  background: rgba(255,255,255,.92); box-shadow: 0 4px 14px rgba(0,0,0,.12);
+  overflow: hidden; z-index: 11; cursor: pointer;
+}
+.minimap-title {
+  position: absolute; inset-block-start: 2px; inset-inline-start: 6px;
+  font-size: .62rem; color: var(--muted); pointer-events: none;
+}
+
+</style>
+</head>
+<body>
+<div id="root"></div>
+
+<dialog id="confirm-dialog" aria-labelledby="confirm-title">
+  <h2 id="confirm-title">確認操作</h2>
+  <p id="confirm-text">確定要執行嗎？</p>
+  <div class="dialog-actions">
+    <button type="button" class="btn" id="confirm-cancel" autofocus>取消</button>
+    <button type="button" class="btn danger" id="confirm-ok">確認</button>
+  </div>
+</dialog>
+
+<script>
+var h = React.createElement;
+var useState = React.useState;
+var useEffect = React.useEffect;
+var useRef = React.useRef;
+var useCallback = React.useCallback;
+
+// 固定入口：port 固定 18790，主機名稱依部署環境不同而不同。
+// 部署者可用 <meta name="whiteboard-entries" content="區網:192.168.1.10,Tailscale:100.64.0.1">
+// 覆寫預設值；未設定時只顯示本機入口。
+// 注意：Control UI 的「入口」頁使用 Portal 的隨機 listen port（每次重開都會變），
+// 因此固定入口一律走白板自身的固定 port。
+function buildFixedEntries() {
+  var port = window.location.port || "18790";
+  var entries = [{ label: "本機", url: "http://127.0.0.1:" + port + "/board" }];
+  var meta = document.querySelector('meta[name="whiteboard-entries"]');
+  if (meta && meta.content) {
+    meta.content.split(",").forEach(function (pair) {
+      var parts = pair.split(":");
+      if (parts.length === 2 && parts[0] && parts[1]) {
+        entries.push({ label: parts[0].trim(), url: "http://" + parts[1].trim() + ":" + port + "/board" });
+      }
+    });
+  }
+  return entries;
+}
+var FIXED_ENTRIES = buildFixedEntries();
+
+var API = {
+  state: function () { return fetch("/api/board/state", { credentials: "same-origin" }).then(function (r) { return r.json(); }); },
+  portalUrl: function () {
+    return fetch("/api/board/portal-url", { credentials: "same-origin" }).then(function (r) {
+      if (!r.ok) { return { available: false }; }
+      return r.json();
+    }).catch(function () { return { available: false }; });
+  },
+  sync: function (body) {
+    return fetch("/api/board/sync", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body)
+    }).then(function (r) {
+      return r.json().then(function (j) { return { status: r.status, body: j }; });
+    });
+  },
+  ask: function (body) {
+    return fetch("/api/board/ask", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body)
+    }).then(function (r) { return r.json().then(function (j) { return { status: r.status, body: j }; }); });
+  },
+  comment: function (body) {
+    return fetch("/api/board/comment", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body)
+    }).then(function (r) { return r.json().then(function (j) { return { status: r.status, body: j }; }); });
+  },
+  exportCanvas: function () {
+    return fetch("/api/board/export", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: "{}"
+    }).then(function (r) { return r.json().then(function (j) { return { status: r.status, body: j }; }); });
+  },
+  templates: function () {
+    return fetch("/api/board/templates", { credentials: "same-origin" })
+      .then(function (r) { return r.json(); });
+  },
+  insertTemplate: function (templateId, x, y) {
+    return fetch("/api/board/template", {
+      method: "POST", credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ template_id: templateId, x: x, y: y })
+    }).then(function (r) { return r.json().then(function (j) { return { status: r.status, body: j }; }); });
+  },
+  insertMarkdown: function (md, x, y) {
+    return fetch("/api/board/markdown", {
+      method: "POST", credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ markdown: md, x: x, y: y })
+    }).then(function (r) { return r.json().then(function (j) { return { status: r.status, body: j }; }); });
+  },
+  snapshots: function () {
+    return fetch("/api/board/snapshots", { credentials: "same-origin" })
+      .then(function (r) { return r.json(); });
+  },
+  restoreSnapshot: function (name) {
+    return fetch("/api/board/snapshots/" + encodeURIComponent(name) + "/restore", {
+      method: "POST", credentials: "same-origin",
+      headers: { "Content-Type": "application/json" }, body: "{}"
+    }).then(function (r) { return r.json().then(function (j) { return { status: r.status, body: j }; }); });
+  },
+  exportJson: function () {
+    return fetch("/api/board/export/json", { credentials: "same-origin" })
+      .then(function (r) { return r.json(); });
+  },
+  exportMarkdown: function () {
+    return fetch("/api/board/export/markdown", { credentials: "same-origin" })
+      .then(function (r) { return r.blob(); });
+  },
+  exportExcalidraw: function () {
+    return fetch("/api/board/export/excalidraw", { credentials: "same-origin" })
+      .then(function (r) {
+        if (!r.ok) { return r.json().then(function (j) { return { status: r.status, body: j }; }); }
+        return r.blob().then(function (b) { return { status: r.status, blob: b }; });
+      });
+  },
+  importExcalidraw: function (payload) {
+    return fetch("/api/board/import/excalidraw", {
+      method: "POST", credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload)
+    }).then(function (r) { return r.json().then(function (j) { return { status: r.status, body: j }; }); });
+  },
+  discussions: function () {
+    return fetch("/api/board/discussions", { credentials: "same-origin" })
+      .then(function (r) { return r.json(); });
+  },
+  createDiscussion: function (payload) {
+    return fetch("/api/board/discussions", {
+      method: "POST", credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload)
+    }).then(function (r) { return r.json().then(function (j) { return { status: r.status, body: j }; }); });
+  },
+  discussionAction: function (threadId, action, payload) {
+    return fetch("/api/board/discussions/" + encodeURIComponent(threadId) + "/" + action, {
+      method: "POST", credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload || {})
+    }).then(function (r) { return r.json().then(function (j) { return { status: r.status, body: j }; }); });
+  },
+  linkCard: function (url) {
+    return fetch("/api/board/link", {
+      method: "POST", credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ url: url })
+    }).then(function (r) { return r.json().then(function (j) { return { status: r.status, body: j }; }); });
+  },
+  insertEmbed: function (url, x, y) {
+    return fetch("/api/board/embed", {
+      method: "POST", credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ url: url, x: x || 0, y: y || 0 })
+    }).then(function (r) { return r.json().then(function (j) { return { status: r.status, body: j }; }); });
+  },
+  createTodo: function (payload) {
+    return fetch("/api/board/todo", {
+      method: "POST", credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload)
+    }).then(function (r) { return r.json().then(function (j) { return { status: r.status, body: j }; }); });
+  },
+  createCodeBlock: function (payload) {
+    return fetch("/api/board/code-block", {
+      method: "POST", credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload)
+    }).then(function (r) { return r.json().then(function (j) { return { status: r.status, body: j }; }); });
+  },
+  exportPdf: function (pages, filename) {
+    return fetch("/api/board/export/pdf", {
+      method: "POST", credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ pages: pages, filename: filename })
+    }).then(function (r) {
+      if (!r.ok) { return r.json().then(function (j) { return { status: r.status, body: j }; }); }
+      return r.blob().then(function (b) { return { status: r.status, blob: b }; });
+    });
+  },
+  importPdf: function (data, dpi) {
+    return fetch("/api/board/pdf/import", {
+      method: "POST", credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ data: data, dpi: dpi || 120 })
+    }).then(function (r) { return r.json().then(function (j) { return { status: r.status, body: j }; }); });
+  },
+  sketchToShapes: function () {
+    return fetch("/api/board/sketch-to-shapes", {
+      method: "POST", credentials: "same-origin",
+      headers: { "Content-Type": "application/json" }, body: "{}"
+    }).then(function (r) { return r.json().then(function (j) { return { status: r.status, body: j }; }); });
+  },
+  exportExternal: function (target) {
+    return fetch("/api/board/export/" + target, { credentials: "same-origin" })
+      .then(function (r) { return r.json(); });
+  },
+  presence: function (payload) {
+    return fetch("/api/board/presence", {
+      method: "POST", credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload)
+    }).then(function (r) { return r.json(); });
+  }
+
+};
+
+// 元素簽章：只取會影響內容的穩定欄位，用來辨識「onChange 是否只是剛套用遠端場景的回音」。
+// 比對指紋而非時間窗：時間窗在背景分頁被節流時會失效，導致 AI 的場景被前端原封寫回。
+//
+// 刻意排除 version / versionNonce：Excalidraw 在 restore 階段會 mutate 元素
+// （重算 version/versionNonce），若納入簽章，伺服器原始 payload 的簽章與
+// restore 後場景的簽章必然不等 → 回音永遠偵測不到。
+// 依 id 排序：元素順序不應影響指紋。
+function sceneSignature(elements) {
+  try {
+    var rows = (elements || []).map(function (el) {
+      return [
+        el.id, el.isDeleted ? 1 : 0,
+        el.x || 0, el.y || 0, el.width || 0, el.height || 0,
+        el.angle || 0, el.text || ""
+      ];
+    });
+    rows.sort(function (a, b) {
+      var ka = String(a[0] || ""), kb = String(b[0] || "");
+      return ka < kb ? -1 : (ka > kb ? 1 : 0);
+    });
+    return JSON.stringify(rows);
+  } catch (err) {
+    return null;
+  }
+}
+
+function confirmDialog(title, text, okLabel) {
+  return new Promise(function (resolve) {
+    var dlg = document.getElementById("confirm-dialog");
+    document.getElementById("confirm-title").textContent = title;
+    document.getElementById("confirm-text").textContent = text;
+    document.getElementById("confirm-ok").textContent = okLabel || "確認";
+    var okBtn = document.getElementById("confirm-ok");
+    var cancelBtn = document.getElementById("confirm-cancel");
+    function cleanup(result) {
+      okBtn.removeEventListener("click", onOk);
+      cancelBtn.removeEventListener("click", onCancel);
+      dlg.removeEventListener("cancel", onCancel);
+      dlg.removeEventListener("close", onClose);
+      resolve(result);
+    }
+    function onOk() { cleanup(true); dlg.close(); }
+    function onCancel() { cleanup(false); }
+    function onClose() { cleanup(false); }
+    okBtn.addEventListener("click", onOk);
+    cancelBtn.addEventListener("click", onCancel);
+    dlg.addEventListener("cancel", onCancel);
+    dlg.addEventListener("close", onClose);
+    dlg.showModal();
+  });
+}
+
+
+// 元素還原（restore）。
+//
+// 為什麼必要：Excalidraw 的 updateScene() **不會**執行元素 restore，
+// 文字元素因此缺 baseline，渲染時 (height - baseline) 為 NaN → 文字完全不繪製
+// （方塊看起來是空的）。任何把外部產生的元素塞進場景的路徑都必須先 restore。
+function restoreElementsSafe(elements) {
+  try {
+    if (window.ExcalidrawLib && window.ExcalidrawLib.restoreElements) {
+      return window.ExcalidrawLib.restoreElements(elements, null);
+    }
+  } catch (err) {
+    // restore 失敗時仍以原元素載入（寧可版面偏移，也不要整張空白）
+  }
+  return elements;
+}
+
+// 取得場景中的圖片檔案（Excalidraw 的 BinaryFiles）。
+//
+// 0.17.6 bundle 實測：二進位檔存在**獨立的 this.files**（不是 appState.files）。
+//   - 寫入：api.addFiles([{id, mimeType, dataURL, created}])（updateScene 會忽略 files）
+//   - 讀出：api.getFiles()
+//   - appState.files 在 0.17.6 不存在 → 塞進去不會生效，渲染層收不到
+function sceneFiles(api) {
+  if (!api) { return {}; }
+  var out = {};
+  try {
+    if (typeof api.getFiles === "function") {
+      var f = api.getFiles();
+      if (f && typeof f === "object") {
+        Object.keys(f).forEach(function (k) { out[k] = f[k]; });
+      }
+    }
+  } catch (err) { /* ignore */ }
+  return out;
+}
+
+// 把檔案灌進 Excalidraw 的 this.files（0.17.6 的唯一寫入途徑）。
+//
+// 順序很重要：必須**先** updateScene 放元素，**再** addFiles，
+// 否則 addFiles 掃描場景時找不到對應的圖片元素，渲染快取不會重建。
+function addFilesToScene(api, files) {
+  if (!api || !files) { return 0; }
+  var list = [];
+  Object.keys(files).forEach(function (k) {
+    var meta = files[k];
+    if (!meta || !meta.dataURL) { return; }
+    list.push({
+      id: meta.id || k,
+      mimeType: meta.mimeType || "image/png",
+      dataURL: meta.dataURL,
+      created: meta.created || Date.now()
+    });
+  });
+  if (!list.length) { return 0; }
+  try {
+    if (typeof api.addFiles === "function") {
+      api.addFiles(list);
+      return list.length;
+    }
+  } catch (err) { /* ignore */ }
+  return 0;
+}
+
+// 下載 blob（PNG／SVG／JSON／Markdown 匯出共用）
+function downloadBlob(blob, filename) {
+  var url = URL.createObjectURL(blob);
+  var a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  window.setTimeout(function () {
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+  }, 1000);
+}
+
+// 場景座標 → 視窗座標（相對於畫布容器）
+// Excalidraw 的變換：viewport = (scene + offset) * zoom - scroll
+// Excalidraw 0.17.6 座標慣例（由 UMD bundle 實測確認）：
+//   client = (scene + scroll) * zoom + offset      ← client 是 viewport 座標
+//   scene  = (client - offset) / zoom - scroll
+//
+// 其中 offsetLeft / offsetTop 來自 excalidrawContainer.getBoundingClientRect()，
+// 是 **Excalidraw 容器在 viewport 中的位置**（不是畫布在容器內的偏移）。
+//
+// scrollX / scrollY 是「螢幕像素」單位的平移量，**不是場景單位**。
+// 弄錯會讓小地圖視窗框、評論釘選、插入位置在平移／縮放後全部錯位。
+//
+// 以下兩個函式的輸入／輸出都是「容器相對座標」（覆蓋層與 Excalidraw 容器同原點），
+// 因此 viewport 座標與容器相對座標相差的 offset 項在此相消。
+function sceneToViewport(sx, sy, view) {
+  if (!view) { return null; }
+  var zoom = view.zoom || 1;
+  return {
+    x: (sx + (view.scrollX || 0)) * zoom,
+    y: (sy + (view.scrollY || 0)) * zoom
+  };
+}
+
+// 容器相對座標 → 場景座標
+function viewportToScene(vx, vy, view) {
+  if (!view) { return { x: 0, y: 0 }; }
+  var zoom = view.zoom || 1;
+  return {
+    x: vx / zoom - (view.scrollX || 0),
+    y: vy / zoom - (view.scrollY || 0)
+  };
+}
+
+// 畫布中心對應的場景座標（插入範本／卡片時用）
+function canvasCenterScene(app) {
+  var zoom = app.zoom ? app.zoom.value : 1;
+  return {
+    x: (app.width || 800) / 2 / zoom - (app.scrollX || 0),
+    y: (app.height || 600) / 2 / zoom - (app.scrollY || 0)
+  };
+}
+
+// 小地圖資料：所有元素的包圍盒
+function computeMiniData(elements) {
+  var boxes = [];
+  var minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+  (elements || []).forEach(function (e) {
+    if (!e || e.isDeleted) { return; }
+    var x = Number(e.x || 0), y = Number(e.y || 0);
+    var w = Number(e.width || 0), h = Number(e.height || 0);
+    boxes.push({ x: x, y: y, w: w, h: h, t: e.type });
+    if (x < minX) { minX = x; }
+    if (y < minY) { minY = y; }
+    if (x + w > maxX) { maxX = x + w; }
+    if (y + h > maxY) { maxY = y + h; }
+  });
+  if (!boxes.length) { return null; }
+  var pad = 80;
+  minX -= pad; minY -= pad; maxX += pad; maxY += pad;
+  var w = Math.max(maxX - minX, 1), h = Math.max(maxY - minY, 1);
+  return { minX: minX, minY: minY, w: w, h: h, boxes: boxes };
+}
+
+// 即時視角：Excalidraw 的 onChange 只在「場景」變動時觸發，
+// onScrollChange 只涵蓋捲動 —— 縮放與容器尺寸變動都不在其中。
+// 因此需要即時視角的元件自行以 rAF 讀取 appState：
+//   - 只在數值真的變化時才 setState（平移時才會重繪）
+//   - 分頁隱藏時暫停（背景分頁不應空轉，符合瀏覽器節流行為）
+//   - 掛在子層而非父層 → 平移不會讓整個白板（含 Excalidraw 子樹）重繪
+function useLiveViewport(apiRef, enabled) {
+  var [view, setView] = useState(null);
+  useEffect(function () {
+    if (!enabled) { return; }
+    var raf = 0;
+    var last = null;
+    var running = true;
+    var read = function () {
+      var api = apiRef.current;
+      if (!api) { return null; }
+      var app = api.getAppState();
+      return {
+        scrollX: app.scrollX || 0,
+        scrollY: app.scrollY || 0,
+        zoom: app.zoom ? app.zoom.value : 1,
+        offsetLeft: app.offsetLeft || 0,
+        offsetTop: app.offsetTop || 0,
+        width: app.width || 800,
+        height: app.height || 600
+      };
+    };
+    var tick = function () {
+      if (!running) { return; }
+      var cur = read();
+      if (cur && (!last
+        || cur.scrollX !== last.scrollX
+        || cur.scrollY !== last.scrollY
+        || cur.zoom !== last.zoom
+        || cur.width !== last.width
+        || cur.height !== last.height
+        || cur.offsetLeft !== last.offsetLeft
+        || cur.offsetTop !== last.offsetTop)) {
+        last = cur;
+        setView(cur);
+      }
+      raf = window.requestAnimationFrame(tick);
+    };
+    var onVisibility = function () {
+      if (document.hidden) {
+        running = false;
+        window.cancelAnimationFrame(raf);
+      } else if (!running) {
+        running = true;
+        last = null;
+        raf = window.requestAnimationFrame(tick);
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    raf = window.requestAnimationFrame(tick);
+    return function () {
+      running = false;
+      window.cancelAnimationFrame(raf);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [apiRef, enabled]);
+  return view;
+}
+
+// 疊層（評論釘選 + 其他使用者游標）：位置需即時視角，故自行訂閱
+function OverlayLayer(props) {
+  var view = useLiveViewport(props.apiRef, true);
+  return h("div", { className: "overlay-layer" },
+    props.threads.map(function (t, i) {
+      var p = sceneToViewport(t.x, t.y, view);
+      if (!p) { return null; }
+      return h("button", {
+        key: t.id,
+        type: "button",
+        className: "comment-pin"
+          + (t.status === "resolved" ? " resolved" : "")
+          + (props.activeThreadId === t.id ? " active" : ""),
+        style: { left: p.x + "px", top: p.y + "px" },
+        title: (t.title || t.body || "評論") + "（" + (t.reply_count || 0) + " 則回覆）",
+        "aria-label": "評論：" + (t.title || t.body),
+        onClick: function () { props.onSelectThread(t.id); }
+      }, String(i + 1));
+    }),
+    props.presences.filter(function (p) { return p.client_id !== props.clientId; })
+      .map(function (p) {
+        var v = sceneToViewport(p.x, p.y, view);
+        if (!v) { return null; }
+        return h("div", {
+          key: p.client_id, className: "peer-cursor",
+          style: { left: v.x + "px", top: v.y + "px" }
+        },
+          h("span", {
+            className: "peer-name",
+            style: { background: p.color || "#1971c2" },
+            title: "點擊跟隨此人的視角",
+            role: "button",
+            tabIndex: 0,
+            onClick: function () { props.onFollow(p); },
+            onKeyDown: function (ev) {
+              if (ev.key === "Enter" || ev.key === " ") {
+                ev.preventDefault();
+                props.onFollow(p);
+              }
+            }
+          }, (props.followId === p.client_id ? "⤷ " : "") + (p.name || "使用者")),
+          h("svg", { width: 18, height: 18, viewBox: "0 0 18 18" },
+            h("path", { d: "M2 1 L16 9 L9 10.5 L6 16 Z", fill: p.color || "#1971c2" }))
+        );
+      })
+  );
+}
+
+// 小地圖元件（Excalidraw 0.17 內建無此功能，自製）
+function MiniMapView(props) {
+  var data = props.data;
+  // 視窗框必須即時：平移／縮放都要跟著畫面走
+  var view = useLiveViewport(props.apiRef, true);
+  if (!data) { return null; }
+  var W = 188, H = 128;
+  var scale = Math.min(W / data.w, H / data.h);
+  var offX = (W - data.w * scale) / 2;
+  var offY = (H - data.h * scale) / 2;
+  var zoom = (view && view.zoom) || 1;
+  // 畫布可見區在場景座標中的範圍：
+  //   左緣 = -scrollX、右緣 = width / zoom - scrollX（scrollX 是螢幕像素）
+  var vx = -((view && view.scrollX) || 0);
+  var vy = -((view && view.scrollY) || 0);
+  var vw = ((view && view.width) || 800) / zoom;
+  var vh = ((view && view.height) || 600) / zoom;
+  var toX = function (sx) { return offX + (sx - data.minX) * scale; };
+  var toY = function (sy) { return offY + (sy - data.minY) * scale; };
+  return h("svg", {
+    className: "minimap-svg",
+    width: W, height: H, viewBox: "0 0 " + W + " " + H,
+    onClick: function (ev) {
+      var rect = ev.currentTarget.getBoundingClientRect();
+      var sx = (ev.clientX - rect.left - offX) / scale + data.minX;
+      var sy = (ev.clientY - rect.top - offY) / scale + data.minY;
+      if (props.onJump) { props.onJump(sx, sy); }
+    },
+    role: "img", "aria-label": "小地圖：點擊可跳至該位置"
+  },
+    data.boxes.map(function (b, i) {
+      return h("rect", {
+        key: i, x: toX(b.x), y: toY(b.y),
+        width: Math.max(b.w * scale, 1), height: Math.max(b.h * scale, 1),
+        fill: b.t === "text" ? "#adb5bd" : "#868e96", opacity: 0.45, rx: 1
+      });
+    }),
+    h("rect", {
+      x: toX(vx), y: toY(vy), width: Math.max(vw * scale, 4), height: Math.max(vh * scale, 4),
+      fill: "none", stroke: "#1971c2", strokeWidth: 1.5, rx: 2
+    })
+  );
+}
+
+function WhiteboardApp() {
+  var excalidrawAPI = useRef(null);
+  var [apiReady, setApiReady] = useState(false);
+  var [selectedIds, setSelectedIds] = useState([]);
+  var [prompt, setPrompt] = useState("");
+  var [queue, setQueue] = useState([]);
+  var [revision, setRevision] = useState(0);
+  var [statusMsg, setStatusMsg] = useState("已連線");
+  var [busy, setBusy] = useState(false);
+  var [failed, setFailed] = useState(false);
+  var [conflict, setConflict] = useState(null);
+  var [toast, setToast] = useState("");
+  var [canvasReady, setCanvasReady] = useState(false);
+
+  // ── Module 1／4／5／6 面板狀態 ──
+  var [dockOpen, setDockOpen] = useState(true);
+  var [dockTab, setDockTab] = useState("view");
+  var [templates, setTemplates] = useState([]);
+  var [snapshots, setSnapshots] = useState([]);
+  var [threads, setThreads] = useState([]);
+  var [presences, setPresences] = useState([]);
+  var [activeThreadId, setActiveThreadId] = useState(null);
+  var [commentTitle, setCommentTitle] = useState("");
+  var [commentBody, setCommentBody] = useState("");
+  var [commentVote, setCommentVote] = useState("");
+  var [commentTimer, setCommentTimer] = useState("");
+  var [replyDraft, setReplyDraft] = useState({});
+  var [gridOn, setGridOn] = useState(false);
+  var [snapOn, setSnapOn] = useState(true);
+  var [minimapOn, setMinimapOn] = useState(true);
+  var [miniData, setMiniData] = useState(null);
+  var [sceneVersion, setSceneVersion] = useState(0);
+  var [tick, setTick] = useState(0);
+  // 跟隨模式（spotlight）：跟著某位協作者的視角移動
+  var [followId, setFollowId] = useState(null);
+  var followIdRef = useRef(null);
+  var [linkUrl, setLinkUrl] = useState("");
+  var [embedUrl, setEmbedUrl] = useState("");
+  var [todoText, setTodoText] = useState("");
+  var [todoTitle, setTodoTitle] = useState("");
+  var [codeText, setCodeText] = useState("");
+  // 現行 Control UI 入口網址（Portal 每次重開的隨機網址，由自癒回合寫入）
+  var [portalUrl, setPortalUrl] = useState(null);
+
+  var remoteSceneSig = useRef(null);
+  // 每個瀏覽器分頁一個 client id（sessionStorage），用於 presence 游標識別。
+  var clientIdRef = useRef(null);
+  if (!clientIdRef.current) {
+    clientIdRef.current = (function () {
+      try {
+        var key = "wb_client_id";
+        var val = window.sessionStorage.getItem(key);
+        if (!val) {
+          val = "c_" + Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
+          window.sessionStorage.setItem(key, val);
+        }
+        return val;
+      } catch (err) {
+        return "c_" + Math.random().toString(36).slice(2, 10);
+      }
+    })();
+  }
+  var lastSceneSig = useRef(null);
+  // 載入失敗旗標：伺服器內容沒載進來時，必須禁止任何自動同步，
+  // 否則空場景會被寫回伺服器、覆蓋既有內容（2026-11-25 實測事故）。
+  var loadFailedRef = useRef(false);
+  var serverElementCount = useRef(0);
+  // 載入「嘗試是否已結束」旗標：背景分頁的 fetch 會被瀏覽器節流而遲遲不完成，
+  // 此時絕不可解除載入護欄（否則空場景會被同步回去覆蓋伺服器內容）。
+  var loadCompleted = useRef(false);
+  var loadRetryCount = useRef(0);
+  var forcePending = useRef(false);
+  // 載入中：在初始場景套用完成前不允許任何同步寫入。
+  // Excalidraw 掛載時會先觸發一次「空場景」onChange；若不擋下，該次同步會在
+  // 700ms 延遲後、帶著「已是伺服器最新值」的 baseRevision 送出 →
+  // 伺服器上的白板被空場景整份覆蓋（元素歸零）。
+  var hydrating = useRef(true);
+  var syncTimer = useRef(null);
+  var pendingSync = useRef(false);
+  var conflictRef = useRef(false);
+  var lastKnownRevision = useRef(0);
+  var esRef = useRef(null);
+  // 已送上伺服器的圖片檔案 id（避免每次同步都重傳整包 base64）
+  var uploadedFileIds = useRef({});
+
+  var loadPortalUrl = useCallback(function () {
+    API.portalUrl().then(function (data) {
+      setPortalUrl(data && data.available ? data : null);
+    });
+  }, []);
+
+  useEffect(function () {
+    loadPortalUrl();
+    var t = window.setInterval(loadPortalUrl, 60000);
+    return function () { window.clearInterval(t); };
+  }, [loadPortalUrl]);
+
+  var handleCopyEntry = useCallback(function (url) {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(url).then(function () {
+        flash("已複製固定入口：" + url);
+      }, function () {
+        flash("複製失敗，請手動複製：" + url);
+      });
+      return;
+    }
+    flash("請手動複製：" + url);
+  }, [flash]);
+
+  var flash = useCallback(function (msg) {
+    setToast(msg);
+    window.setTimeout(function () { setToast(""); }, 4000);
+  }, []);
+
+  // 套用遠端場景：一次 updateScene 帶齊元素與視圖，並記下簽章供 onChange 判斷回音
+  var applyRemoteScene = useCallback(function (api, data) {
+    if (!api || !Array.isArray(data.elements)) { return; }
+    var viewport = data.viewport || {};
+    var elements = data.elements;
+    // 必須先經過 Excalidraw 自己的 restore。
+    //
+    // updateScene() **不會** 執行元素 restore，文字元素因此缺 baseline；
+    // Excalidraw 渲染文字時 baseline 偏移為 (height - baseline)，
+    // 缺 baseline 會算出 NaN → 整段文字不繪製（方塊看起來是空的）。
+    // restoreElements() 會補齊 baseline、正規化欄位並修復綁定關係。
+    try {
+      if (window.ExcalidrawLib && window.ExcalidrawLib.restoreElements) {
+        elements = window.ExcalidrawLib.restoreElements(elements, null);
+      }
+    } catch (err) {
+      // restore 失敗時仍以原元素載入（寧可版面偏移，也不要整張白板空白）
+    }
+    remoteSceneSig.current = sceneSignature(elements);
+    // 圖片檔案也要一併帶回來：
+    // 圖片元素只存 fileId，實際內容在伺服器端檔案庫 → 沒帶回來就會變成破圖。
+    var serverFiles = data.files || {};
+    Object.keys(serverFiles).forEach(function (fid) {
+      uploadedFileIds.current[fid] = true;
+    });
+    api.updateScene({
+      elements: elements,
+      appState: Object.assign({}, data.appState || {}, {
+        scrollX: viewport.scrollX || 0,
+        scrollY: viewport.scrollY || 0,
+        zoom: { value: viewport.zoom || 1 }
+      })
+    });
+    // 檔案必須經 addFiles 灌進 this.files（0.17.6 的唯一寫入途徑）；
+    // updateScene 完全忽略 files 參數 → 塞 appState.files 是無效的。
+    addFilesToScene(api, serverFiles);
+  }, []);
+
+  var loadState = useCallback(function (opts) {
+    var options = opts || {};
+    loadCompleted.current = false;
+    return API.state().then(function (data) {
+      applyRemoteScene(excalidrawAPI.current, data);
+      lastKnownRevision.current = data.revision || 0;
+      serverElementCount.current = (data.elements || []).length;
+      loadFailedRef.current = false;
+      loadCompleted.current = true;
+      loadRetryCount.current = 0;
+      setRevision(data.revision || 0);
+      if (!options.keepConflict) { setConflict(null); }
+      // 保險：若 Excalidraw 未因場景套用而觸發 onChange（內容相同時可能不觸發），
+      // 逾時後仍解除載入護欄，避免使用者後續操作全部被忽略。
+      setTimeout(function () {
+        var api = excalidrawAPI.current;
+        var sceneEmpty = !api || api.getSceneElements().length === 0;
+        if (!loadCompleted.current) {
+          // 載入尚未完成（背景分頁的 fetch 被瀏覽器節流）→ 保持護欄並重試。
+          if (loadRetryCount.current < 3) {
+            loadRetryCount.current += 1;
+            loadState().catch(function () {});
+          }
+          return;
+        }
+        if (sceneEmpty && serverElementCount.current > 0) {
+          // 伺服器有內容但本地場景是空的 → 載入失敗。
+          // 此時絕不可解除護欄：一旦解除，空場景就會被同步回去覆蓋伺服器內容。
+          loadFailedRef.current = true;
+          setStatusMsg("白板載入失敗，自動同步已暫停");
+          flash("白板載入失敗（伺服器內容未載入），自動同步已暫停；請按「重新載入」");
+          return;
+        }
+        hydrating.current = false;
+      }, 1500);
+      return data;
+    }).catch(function (err) {
+      // 連線失敗（伺服器重啟中、網路中斷…）：保持護欄並停用自動同步。
+      loadCompleted.current = true;
+      loadFailedRef.current = true;
+      setStatusMsg("白板載入失敗，自動同步已暫停");
+      flash("白板載入失敗：無法取得伺服器內容，自動同步已暫停；請按「重新載入」重試");
+      throw err;
+    });
+  }, [applyRemoteScene, flash]);
+
+  // 初始載入由 onApiReady 觸發（Excalidraw API 就緒後才套用場景），
+  // 避免重複 fetch 與重複 updateScene。
+  useEffect(function () {
+    return function () {};
+  }, []);
+
+  // SSE：board_updated / canvas_updated，含指數退避重連
+  useEffect(function () {
+    var closed = false;
+    var attempt = 0;
+    var timer = null;
+
+    function connect() {
+      if (closed) { return; }
+      var es = new EventSource("/events", { withCredentials: true });
+      esRef.current = es;
+
+      es.onopen = function () { attempt = 0; };
+      es.onmessage = function (ev) {
+        var payload;
+        try { payload = JSON.parse(ev.data); } catch (e) { return; }
+        if (payload.event === "board_updated") {
+          // 衝突狀態下絕對不能套用遠端場景：applyRemoteScene 會整份替換畫面元素，
+          // 使用者尚未送出的本機修改會被無聲清掉，且 lastKnownRevision 已被更新，
+          // 之後按「以本機內容覆蓋」會拿已被覆蓋的場景去覆蓋遠端（等於什麼都沒蓋）。
+          if (conflictRef.current) {
+            setStatusMsg("白板已被其他端更新（自動同步已暫停，本機修改已保留）");
+            return;
+          }
+          // 使用者已選擇「以本機內容覆蓋」但覆蓋尚未送出時，
+          // SSE 若在此刻套用遠端場景會蓋掉剛擷取的本機內容。
+          if (forcePending.current) {
+            setStatusMsg("正在以本機內容覆蓋白板…");
+            return;
+          }
+          API.state().then(function (data) {
+            // 續段也要再檢查一次：若 409 是在 API.state() 往返期間發生的，
+            // 同步點的守衛擋不住，仍會套用遠端場景而清掉本機未送出修改。
+            if (conflictRef.current) {
+              setStatusMsg("白板已被其他端更新（自動同步已暫停，本機修改已保留）");
+              return;
+            }
+            if (forcePending.current) {
+              setStatusMsg("正在以本機內容覆蓋白板…");
+              return;
+            }
+            var rev = data.revision || 0;
+            if (rev === lastKnownRevision.current) { return; }
+            lastKnownRevision.current = rev;
+            setRevision(rev);
+            setBusy(false);
+            setFailed(false);
+            setStatusMsg("AI 已更新白板");
+            applyRemoteScene(excalidrawAPI.current, data);
+          });
+        } else if (payload.event === "discussions_updated") {
+          loadDiscussions();
+        } else if (payload.event === "presence") {
+          setPresences(payload.presences || []);
+          var fid = followIdRef.current;
+          if (fid) {
+            var peers = payload.presences || [];
+            for (var pi = 0; pi < peers.length; pi++) {
+              if (peers[pi].client_id === fid) {
+                applyFollowViewport(peers[pi]);
+                break;
+              }
+            }
+          }
+        } else if (payload.event === "canvas_updated") {
+          setBusy(false);
+          setFailed(false);
+          setCanvasReady(true);
+          setStatusMsg("成品畫布已生成");
+          if (pendingSync.current) {
+            pendingSync.current = false;
+            window.open("/canvas", "_blank");
+          }
+        }
+      };
+      es.onerror = function () {
+        es.close();
+        if (closed) { return; }
+        attempt += 1;
+        var delay = Math.min(15000, 800 * Math.pow(2, Math.min(attempt, 4)));
+        setStatusMsg("連線中斷，" + Math.round(delay / 1000) + " 秒後重連");
+        timer = window.setTimeout(connect, delay);
+      };
+    }
+
+    connect();
+    return function () {
+      closed = true;
+      if (timer) { window.clearTimeout(timer); }
+      if (esRef.current) { esRef.current.close(); }
+    };
+  }, [applyRemoteScene]);
+
+  var scheduleSync = useCallback(function (elements, appState, selected, force) {
+    if (conflictRef.current && !force) { return; }
+    // 載入失敗時禁止自動同步：本地場景不可靠，送回去會覆蓋伺服器內容。
+    if (loadFailedRef.current && !force) { return; }
+    window.clearTimeout(syncTimer.current);
+    syncTimer.current = window.setTimeout(function () {
+      // 新出現的圖片檔案要上傳（元素只有 fileId，內容要另外送）
+      // 只送「還沒上傳過且被元素引用」的檔案，避免每次同步都帶整包 base64。
+      var filesToSend = {};
+      var allFiles = sceneFiles(excalidrawAPI.current);
+      (elements || []).forEach(function (el) {
+        if (!el) { return; }
+        var fid = el.fileId;
+        if (!fid || uploadedFileIds.current[fid]) { return; }
+        var meta = allFiles[fid];
+        if (!meta || !meta.dataURL) { return; }
+        filesToSend[fid] = {
+          id: fid,
+          mimeType: meta.mimeType || "image/png",
+          dataURL: meta.dataURL,
+          created: meta.created || Date.now()
+        };
+      });
+      API.sync({
+        elements: elements,
+        appState: { viewBackgroundColor: appState.viewBackgroundColor },
+        files: Object.keys(filesToSend).length ? filesToSend : undefined,
+        // 跟隨模式：本機視角是被動跟隨的，送出會與被跟隨者互相覆蓋 → 略過
+        viewport: followIdRef.current ? undefined : {
+          scrollX: appState.scrollX || 0,
+          scrollY: appState.scrollY || 0,
+          zoom: appState.zoom ? appState.zoom.value : 1
+        },
+        selectedIds: selected,
+        baseRevision: lastKnownRevision.current,
+        force: !!force
+      }).then(function (res) {
+        if (res.status === 409) {
+          // 保留本機場景（不丟失未存檔修改），暫停自動同步並讓使用者選擇處理方式
+          conflictRef.current = true;
+          var remoteRev = (res.body && res.body.revision) || null;
+          if (remoteRev) {
+            // client 的基準版本要跟上一致，否則 UI 顯示的版本與 client 認知會不同
+            lastKnownRevision.current = remoteRev;
+            setRevision(remoteRev);
+          }
+          setConflict({ revision: remoteRev });
+          setStatusMsg("白板內容衝突，自動同步已暫停");
+          flash("白板已被其他端更新：可重新載入，或以本機內容覆蓋");
+          return;
+        }
+        if (res.status < 400 && res.body && res.body.revision) {
+          lastKnownRevision.current = res.body.revision;
+          setRevision(res.body.revision);
+          Object.keys(filesToSend).forEach(function (fid) {
+            uploadedFileIds.current[fid] = true;
+          });
+          if (res.body.kept_missing) {
+            // 伺服器保留了「本地場景缺少、但也沒被標記刪除」的元素：
+            // 代表本地場景不完整（常見於載入失敗），提醒使用者重新載入。
+            flash(
+              "本地場景缺少 " + res.body.kept_missing
+              + " 個元素，伺服器已保留；請重新載入以取得完整內容"
+            );
+            loadState();
+          }
+          if (res.body.merged) {
+            // 元素級合併：伺服器端可能已含其他端的新元素，
+            // 本機場景已過時 → 立即重新載入權威狀態，避免下一輪整份覆蓋。
+            var stats = res.body.merge_stats || {};
+            var added = (stats.added || []).length;
+            var updated = (stats.updated || []).length;
+            flash(
+              "已合併其他端的變更（新增 " + added + "、更新 " + updated + " 個元素）"
+            );
+            loadState();
+          }
+        }
+        forcePending.current = false;
+      });
+    }, 700);
+  }, [flash]);
+
+  var handleChange = useCallback(function (elements, appState) {
+    var selected = Object.keys(appState.selectedElementIds || {}).filter(function (id) {
+      return appState.selectedElementIds[id];
+    });
+    setSelectedIds(selected);
+    var sig = sceneSignature(elements);
+    // 場景內容有變 → 通知小地圖重繪（內容不變時不觸發 re-render）
+    if (sig !== lastSceneSig.current) {
+      lastSceneSig.current = sig;
+      setSceneVersion(function (v) { return v + 1; });
+    }
+    // 載入中：一律不同步（否則初始空場景會清空伺服器白板）。
+    // 當 onChange 的內容與剛套用的遠端場景相同時，代表套用完成，解除護欄。
+    if (hydrating.current) {
+      if (remoteSceneSig.current && sig === remoteSceneSig.current) {
+        hydrating.current = false;
+      }
+      return;
+    }
+    // 若這次 onChange 的內容與剛套用的遠端場景完全相同，代表只是套用的回音，
+    // 不回寫（否則 AI 的場景會被前端原封覆蓋回去，形成自激迴圈）。
+    if (remoteSceneSig.current) {
+      if (sig === remoteSceneSig.current) { return; }
+      remoteSceneSig.current = null;
+    }
+    scheduleSync(elements, appState, selected);
+  }, [scheduleSync]);
+
+  var sendAsk = useCallback(function (text) {
+    var body = { prompt: text, selectedIds: selectedIds };
+    setBusy(true);
+    setFailed(false);
+    setStatusMsg("OpenClaw 思考與繪製中…");
+    return API.ask(body).then(function (res) {
+      if (res.status >= 400 || !res.body || res.body.ok === false) {
+        setBusy(false);
+        setFailed(true);
+        setStatusMsg("指令送出失敗");
+        flash("指令送出失敗：" + JSON.stringify(res.body || {}).slice(0, 200));
+      } else if (res.body.status === "queued") {
+        var pos = (res.body.job && res.body.job.queue_position) || 1;
+        setStatusMsg("已排隊（第 " + pos + " 位），前一項完成後自動執行");
+      } else {
+        setStatusMsg("已送出，等待 AI 回應…");
+      }
+      return res;
+    });
+  }, [selectedIds, flash]);
+
+  var handleAsk = useCallback(function () {
+    var text = prompt.trim();
+    if (!text) { return; }
+    setPrompt("");
+    sendAsk(text);
+  }, [prompt, sendAsk]);
+
+  var handlePin = useCallback(function () {
+    var text = prompt.trim();
+    if (!text) { return; }
+    setPrompt("");
+    setQueue(function (prev) {
+      return prev.concat([{ targetIds: selectedIds.slice(), prompt: text }]);
+    });
+    flash("已加入待批次處理佇列");
+  }, [prompt, selectedIds, flash]);
+
+  var handleFlush = useCallback(function () {
+    if (queue.length === 0) { return; }
+    var batch = queue.slice();
+    setQueue([]);
+    setBusy(true);
+    setStatusMsg("批次送出評論中…");
+    API.comment({ comments: batch, executeNow: true }).then(function (res) {
+      if (res.status >= 400) {
+        setBusy(false);
+        setFailed(true);
+        setStatusMsg("評論送出失敗");
+        flash("評論送出失敗");
+      } else {
+        setStatusMsg("已送出 " + batch.length + " 則評論");
+      }
+    });
+  }, [queue, flash]);
+
+  var handleExport = useCallback(function () {
+    setBusy(true);
+    setFailed(false);
+    setStatusMsg("正在將白板大綱轉換為互動成品…");
+    pendingSync.current = true;
+    API.exportCanvas().then(function (res) {
+      if (res.status >= 400) {
+        pendingSync.current = false;
+        setBusy(false);
+        setFailed(true);
+        setStatusMsg("成品轉換失敗");
+        flash("成品轉換失敗");
+      }
+    });
+  }, [flash]);
+
+  var handleAutoClassify = useCallback(function () {
+    setPrompt("請幫我把白板上所有零散的便利貼依主題分類，建立分區框並合併重複項目");
+    flash("已填入自動歸類指令，按 Ask OpenClaw 送出");
+  }, [flash]);
+
+  var handleReload = useCallback(function () {
+    conflictRef.current = false;
+    setConflict(null);
+    loadState().then(function () {
+      setStatusMsg("已重新載入白板");
+    });
+  }, [loadState]);
+
+  // 以本機內容覆蓋（使用者明確選擇放棄遠端版本）
+  var handleForceOverwrite = useCallback(function () {
+    var api = excalidrawAPI.current;
+    if (!api) { return; }
+    var scene = api.getSceneElements();
+    var appState = api.getAppState();
+    var selected = Object.keys(appState.selectedElementIds || {}).filter(function (id) {
+      return appState.selectedElementIds[id];
+    });
+    conflictRef.current = false;
+    setConflict(null);
+    setStatusMsg("正在以本機內容覆蓋白板…");
+    forcePending.current = true;
+    scheduleSync(scene, appState, selected, true);
+  }, [scheduleSync]);
+
+
+  // ══════════════ Module 1：視角導航 ══════════════
+  var handleZoomFit = useCallback(function () {
+    var api = excalidrawAPI.current;
+    if (!api) { return; }
+    var els = api.getSceneElements().filter(function (e) { return !e.isDeleted; });
+    if (!els.length) { flash("畫布是空的，沒有可縮放的內容"); return; }
+    api.scrollToContent(els, true);
+    flash("已縮放至適合畫面");
+  }, [flash]);
+
+  var handleZoomSelection = useCallback(function () {
+    var api = excalidrawAPI.current;
+    if (!api) { return; }
+    var app = api.getAppState();
+    var sel = api.getSceneElements().filter(function (e) {
+      return app.selectedElementIds && app.selectedElementIds[e.id] && !e.isDeleted;
+    });
+    if (!sel.length) { flash("請先框選物件，才能縮放至選取範圍"); return; }
+    api.scrollToContent(sel, true);
+    flash("已縮放至選取範圍");
+  }, [flash]);
+
+  var handleToggleGrid = useCallback(function () {
+    var api = excalidrawAPI.current;
+    if (!api) { return; }
+    var app = api.getAppState();
+    var next = app.gridSize ? null : 20;
+    api.updateScene({ appState: Object.assign({}, app, { gridSize: next }) });
+    setGridOn(!!next);
+    flash(next ? "已開啟網格（間距 20）" : "已關閉網格");
+  }, [flash]);
+
+  var handleToggleSnap = useCallback(function () {
+    var api = excalidrawAPI.current;
+    if (!api) { return; }
+    var app = api.getAppState();
+    var next = !app.objectsSnapModeEnabled;
+    api.updateScene({ appState: Object.assign({}, app, { objectsSnapModeEnabled: next }) });
+    setSnapOn(next);
+    flash(next ? "已開啟吸附（對齊輔助線）" : "已關閉吸附");
+  }, [flash]);
+
+  var handleToggleMinimap = useCallback(function () {
+    setMinimapOn(function (v) { return !v; });
+  }, []);
+
+  // 跳到場景座標（小地圖點擊）
+  var handleMiniJump = useCallback(function (sx, sy) {
+    var api = excalidrawAPI.current;
+    if (!api) { return; }
+    var app = api.getAppState();
+    var zoom = app.zoom ? app.zoom.value : 1;
+    api.updateScene({
+      appState: Object.assign({}, app, {
+        // 讓場景點 (sx, sy) 落在畫布中心（Excalidraw 的置中公式）
+        scrollX: (app.width || 800) / 2 / zoom - sx,
+        scrollY: (app.height || 600) / 2 / zoom - sy
+      })
+    });
+  }, []);
+
+  // ══════════════ Module 5：範本庫 ══════════════
+  var loadTemplates = useCallback(function () {
+    return API.templates().then(function (res) {
+      if (res && res.templates) { setTemplates(res.templates); }
+    });
+  }, []);
+
+  var handleInsertTemplate = useCallback(function (tpl) {
+    var api = excalidrawAPI.current;
+    if (!api) { return; }
+    var app = api.getAppState();
+    var zoom = app.zoom ? app.zoom.value : 1;
+    var ox = (app.width || 800) / 2 / zoom - (app.scrollX || 0) - 300;
+    var oy = (app.height || 600) / 2 / zoom - (app.scrollY || 0) - 220;
+    setBusy(true);
+    API.insertTemplate(tpl.id, ox, oy).then(function (res) {
+      setBusy(false);
+      if (res.status >= 400 || !res.body || !res.body.ok) {
+        flash("範本插入失敗：" + JSON.stringify(res.body || {}).slice(0, 120));
+        return;
+      }
+      var current = api.getSceneElements();
+      var merged = restoreElementsSafe(current.concat(res.body.elements || []));
+      api.updateScene({ elements: merged });
+      flash("已插入「" + tpl.name + "」：" + res.body.count + " 個元素");
+    });
+  }, [flash]);
+
+  var handleInsertMarkdown = useCallback(function () {
+    var md = window.prompt("貼上 Markdown（支援 # 標題、- [ ] 待辦、- 項目、程式碼區塊）", "# 標題\n\n- [ ] 待辦事項\n- [x] 已完成\n\n\u0060\u0060\u0060python\nprint(1)\n\u0060\u0060\u0060");
+    if (!md) { return; }
+    var api = excalidrawAPI.current;
+    if (!api) { return; }
+    var app = api.getAppState();
+    var zoom = app.zoom ? app.zoom.value : 1;
+    var ox = (app.width || 800) / 2 / zoom - (app.scrollX || 0) - 360;
+    var oy = (app.height || 600) / 2 / zoom - (app.scrollY || 0) - 200;
+    API.insertMarkdown(md, ox, oy).then(function (res) {
+      if (res.status >= 400 || !res.body || !res.body.ok) {
+        flash("Markdown 轉換失敗");
+        return;
+      }
+      var current = api.getSceneElements();
+      var merged = restoreElementsSafe(current.concat(res.body.elements || []));
+      api.updateScene({ elements: merged });
+      flash("已插入 Markdown 內容：" + res.body.count + " 個元素");
+    });
+  }, [flash]);
+
+  // ══════════════ Module 6：版本歷史 ══════════════
+  var loadSnapshots = useCallback(function () {
+    return API.snapshots().then(function (res) {
+      if (res && res.snapshots) { setSnapshots(res.snapshots); }
+    });
+  }, []);
+
+  var handleRestoreSnapshot = useCallback(function (snap) {
+    confirmDialog(
+      "還原版本",
+      "將白板還原到 " + snap.name + "（" + snap.element_count + " 個元素）。目前的內容會先自動存成快照，仍可再還原回來。",
+      "還原"
+    ).then(function (ok) {
+      if (!ok) { return; }
+      setBusy(true);
+      API.restoreSnapshot(snap.name).then(function (res) {
+        setBusy(false);
+        if (res.status >= 400 || !res.body || !res.body.ok) {
+          flash("還原失敗：" + JSON.stringify(res.body || {}).slice(0, 120));
+          return;
+        }
+        loadState().then(function () {
+          flash("已還原至 " + snap.name + "（rev " + res.body.revision + "）");
+        });
+        loadSnapshots();
+      });
+    });
+  }, [loadState, loadSnapshots, flash]);
+
+  // ══════════════ Module 6：匯出 ══════════════
+  var handleExportPng = useCallback(function () {
+    var api = excalidrawAPI.current;
+    if (!api) { return; }
+    var els = api.getSceneElements().filter(function (e) { return !e.isDeleted; });
+    if (!els.length) { flash("畫布是空的，沒有可匯出的內容"); return; }
+    Promise.resolve(window.ExcalidrawLib.exportToCanvas({
+      elements: els,
+      appState: api.getAppState(),
+      // 圖片檔案是必要的：0.17.6 的 exportToCanvas 只認選項物件的頂層 files，
+      // 不帶就會把畫布上的圖片整個丟掉（像素級實測：不帶 = 0 像素）。
+      files: sceneFiles(api),
+      exportBackground: true,
+      exportScale: 2,
+      mimeType: "image/png"
+    })).then(function (canvas) {
+      return new Promise(function (resolve) { canvas.toBlob(resolve, "image/png"); });
+    }).then(function (blob) {
+      if (!blob) { flash("PNG 匯出失敗"); return; }
+      downloadBlob(blob, "whiteboard.png");
+      flash("已匯出 PNG");
+    }).catch(function () { flash("PNG 匯出失敗"); });
+  }, [flash]);
+
+  var handleExportSvg = useCallback(function () {
+    var api = excalidrawAPI.current;
+    if (!api) { return; }
+    var els = api.getSceneElements().filter(function (e) { return !e.isDeleted; });
+    if (!els.length) { flash("畫布是空的，沒有可匯出的內容"); return; }
+    try {
+      var sceneFileMap = sceneFiles(api);
+      var result = window.ExcalidrawLib.exportToSvg({
+        elements: els,
+        appState: api.getAppState(),
+        // 同 PNG：圖片檔案必須帶入，否則圖片會消失。
+        // 0.17.6 的 exportToSvg 可能讀「第二參數」，也可能讀「頂層鍵」→
+        // 兩種都給（多餘的鍵會被忽略），確保圖片一定進得去。
+        files: sceneFileMap,
+        exportBackground: true
+      }, sceneFileMap);
+      // exportToSvg 在不同版本回傳型別不同：
+      //   - 字串（部分版本）
+      //   - { svg: "<svg…>" } 物件
+      //   - SVG DOM 元素（0.17.x 實際行為）→ 需用 XMLSerializer 序列化
+      var svgText = null;
+      if (typeof result === "string") {
+        svgText = result;
+      } else if (result && typeof result.svg === "string") {
+        svgText = result.svg;
+      } else if (result && result.nodeType === 1 && typeof XMLSerializer !== "undefined") {
+        svgText = new XMLSerializer().serializeToString(result);
+      }
+      if (!svgText) { flash("SVG 匯出失敗：不支援的輸出格式"); return; }
+      downloadBlob(new Blob([svgText], { type: "image/svg+xml;charset=utf-8" }), "whiteboard.svg");
+      flash("已匯出 SVG");
+    } catch (err) {
+      flash("SVG 匯出失敗");
+    }
+  }, [flash]);
+
+  var handleExportJson = useCallback(function () {
+    API.exportJson().then(function (res) {
+      if (!res || !res.elements) { flash("JSON 匯出失敗"); return; }
+      downloadBlob(
+        new Blob([JSON.stringify(res, null, 2)], { type: "application/json" }),
+        "whiteboard.json"
+      );
+      flash("已匯出 JSON（元素 + 拓撲）");
+    });
+  }, [flash]);
+
+  var handleExportMarkdown = useCallback(function () {
+    API.exportMarkdown().then(function (blob) {
+      downloadBlob(blob, "whiteboard-outline.md");
+      flash("已匯出 Markdown 大綱");
+    }).catch(function () { flash("Markdown 匯出失敗"); });
+  }, [flash]);
+
+  // Excalidraw 原生檔（.excalidraw）匯出：檔案可直接用 Excalidraw 開啟編輯
+  var handleExportExcalidraw = useCallback(function () {
+    API.exportExcalidraw().then(function (res) {
+      if (!res || res.status >= 400 || !res.blob) {
+        flash("原生檔匯出失敗：" + JSON.stringify((res && res.body) || {}).slice(0, 120));
+        return;
+      }
+      downloadBlob(res.blob, "whiteboard.excalidraw");
+      flash("已匯出 .excalidraw（可直接用 Excalidraw 開啟）");
+    }).catch(function () { flash("原生檔匯出失敗"); });
+  }, [flash]);
+
+  // Excalidraw 原生檔匯入：伺服器端合併（只新增、不覆蓋既有元素）
+  var handleImportExcalidraw = useCallback(function (ev) {
+    var file = ev.target.files && ev.target.files[0];
+    if (!file) { return; }
+    if (file.size > 20 * 1024 * 1024) { flash("檔案超過 20 MB 上限"); ev.target.value = ""; return; }
+    var reader = new FileReader();
+    reader.onload = function () {
+      var parsed;
+      try {
+        parsed = JSON.parse(String(reader.result));
+      } catch (err) {
+        flash("不是有效的 JSON 檔");
+        return;
+      }
+      setBusy(true);
+      API.importExcalidraw(parsed).then(function (res) {
+        setBusy(false);
+        if (res.status >= 400 || !res.body || !res.body.ok) {
+          flash("匯入失敗：" + ((res.body && res.body.error) || "未知錯誤"));
+          return;
+        }
+        flash("已匯入 " + res.body.imported + " 個元素（既有內容保留）");
+        loadState();
+      }).catch(function () {
+        setBusy(false);
+        flash("匯入失敗：無法連線伺服器");
+      });
+    };
+    reader.readAsText(file);
+    ev.target.value = "";
+  }, [flash, loadState]);
+
+  // ══════════════ Module 4：討論串 ══════════════
+  var loadDiscussions = useCallback(function () {
+    return API.discussions().then(function (res) {
+      if (res && res.threads) { setThreads(res.threads); }
+    });
+  }, []);
+
+  var handleCreateDiscussion = useCallback(function () {
+    var title = commentTitle.trim();
+    var body = commentBody.trim();
+    if (!title && !body) { flash("請先輸入評論內容"); return; }
+    var api = excalidrawAPI.current;
+    var app = api ? api.getAppState() : {};
+    var zoom = app.zoom ? app.zoom.value : 1;
+    var sx = (app.width || 800) / 2 / zoom - (app.scrollX || 0);
+    var sy = (app.height || 600) / 2 / zoom - (app.scrollY || 0);
+    var voteOptions = commentVote.split(/[,，]/).map(function (s) { return s.trim(); })
+      .filter(function (s) { return s.length > 0; });
+    var timerSec = parseInt(commentTimer, 10);
+    API.createDiscussion({
+      title: title,
+      body: body,
+      author: "使用者",
+      element_id: selectedIds[0] || null,
+      x: sx,
+      y: sy,
+      vote_question: voteOptions.length ? title : null,
+      vote_options: voteOptions,
+      timer_seconds: isNaN(timerSec) || timerSec <= 0 ? null : timerSec * 60
+    }).then(function (res) {
+      if (res.status >= 400 || !res.body || !res.body.ok) {
+        flash("新增評論失敗");
+        return;
+      }
+      setCommentTitle(""); setCommentBody(""); setCommentVote(""); setCommentTimer("");
+      loadDiscussions();
+      flash("已新增評論並釘選在畫布上");
+    });
+  }, [commentTitle, commentBody, commentVote, commentTimer, selectedIds, loadDiscussions, flash]);
+
+  var handleReply = useCallback(function (threadId) {
+    var draft = (replyDraft[threadId] || "").trim();
+    if (!draft) { return; }
+    API.discussionAction(threadId, "reply", { body: draft, author: "使用者" }).then(function (res) {
+      if (res.status >= 400) { flash("回覆失敗"); return; }
+      setReplyDraft(function (prev) {
+        var next = Object.assign({}, prev);
+        delete next[threadId];
+        return next;
+      });
+      loadDiscussions();
+    });
+  }, [replyDraft, loadDiscussions, flash]);
+
+  var handleResolve = useCallback(function (thread) {
+    var next = thread.status === "resolved" ? "open" : "resolved";
+    API.discussionAction(thread.id, "resolve", { status: next }).then(function (res) {
+      if (res.status >= 400) { flash("更新狀態失敗"); return; }
+      loadDiscussions();
+    });
+  }, [loadDiscussions, flash]);
+
+  var handleReact = useCallback(function (thread, emoji) {
+    API.discussionAction(thread.id, "react", { emoji: emoji }).then(function (res) {
+      if (res.status >= 400) { flash("表情回應失敗"); return; }
+      loadDiscussions();
+    });
+  }, [loadDiscussions, flash]);
+
+  var handleVote = useCallback(function (thread, option) {
+    API.discussionAction(thread.id, "vote", { option: option }).then(function (res) {
+      if (res.status >= 400) { flash("投票失敗"); return; }
+      loadDiscussions();
+    });
+  }, [loadDiscussions, flash]);
+
+  // ══════════════ Module 4：多人游標 presence ══════════════
+  var presenceTimer = useRef(null);
+  var sendPresence = useCallback(function (sceneX, sceneY) {
+    if (presenceTimer.current) { return; }
+    presenceTimer.current = window.setTimeout(function () {
+      presenceTimer.current = null;
+      var api = excalidrawAPI.current;
+      var app = api ? api.getAppState() : {};
+      API.presence({
+        client_id: clientIdRef.current,
+        name: "使用者",
+        color: "#1971c2",
+        x: sceneX,
+        y: sceneY,
+        zoom: app.zoom ? app.zoom.value : 1,
+        viewport: {
+          scrollX: app.scrollX || 0,
+          scrollY: app.scrollY || 0,
+          width: app.width || 800,
+          height: app.height || 600
+        }
+      });
+    }, 150);
+  }, []);
+
+  var handlePointerMove = useCallback(function (ev) {
+    var api = excalidrawAPI.current;
+    if (!api) { return; }
+    var host = ev.currentTarget;
+    var rect = host.getBoundingClientRect();
+    var app = api.getAppState();
+    var zoom = app.zoom ? app.zoom.value : 1;
+    var p = viewportToScene(ev.clientX - rect.left, ev.clientY - rect.top, {
+      scrollX: app.scrollX || 0,
+      scrollY: app.scrollY || 0,
+      zoom: zoom,
+      offsetLeft: app.offsetLeft || 0,
+      offsetTop: app.offsetTop || 0
+    });
+    sendPresence(p.x, p.y);
+  }, [sendPresence]);
+
+
+  // 初次載入：範本庫、版本快照、討論串
+  useEffect(function () {
+    loadTemplates();
+    loadSnapshots();
+    loadDiscussions();
+  }, [loadTemplates, loadSnapshots, loadDiscussions]);
+
+  // 倒數計時：每秒重繪，讓討論串上的剩餘時間與到期狀態即時更新
+  useEffect(function () {
+    var hasTimer = threads.some(function (t) { return t.timer && t.timer_remaining > 0; });
+    if (!hasTimer) { return; }
+    var id = window.setInterval(function () { setTick(function (v) { return v + 1; }); }, 1000);
+    return function () { window.clearInterval(id); };
+  }, [threads]);
+
+  // 小地圖資料：場景變動時重算包圍盒
+  useEffect(function () {
+    var api = excalidrawAPI.current;
+    if (!api) { return; }
+    setMiniData(computeMiniData(api.getSceneElements()));
+  }, [sceneVersion]);
+
+
+  // ══════════════ Module 4：跟隨模式（spotlight）══════════════
+  var applyFollowViewport = useCallback(function (peer) {
+    var api = excalidrawAPI.current;
+    if (!api || !peer) { return; }
+    var app = api.getAppState();
+    var vp = peer.viewport || {};
+    var next = {
+      scrollX: vp.scrollX !== undefined ? vp.scrollX : (app.scrollX || 0),
+      scrollY: vp.scrollY !== undefined ? vp.scrollY : (app.scrollY || 0),
+      zoom: peer.zoom || vp.zoom || (app.zoom ? app.zoom.value : 1)
+    };
+    var changed = Math.abs(next.scrollX - (app.scrollX || 0)) > 0.5
+      || Math.abs(next.scrollY - (app.scrollY || 0)) > 0.5
+      || Math.abs(next.zoom - (app.zoom ? app.zoom.value : 1)) > 0.001;
+    if (!changed) { return; }
+    api.updateScene({ appState: Object.assign({}, app, next) });
+  }, []);
+
+  var toggleFollow = useCallback(function (peer) {
+    var next = (followIdRef.current === peer.client_id) ? null : peer.client_id;
+    followIdRef.current = next;
+    setFollowId(next);
+    if (next) {
+      applyFollowViewport(peer);
+      flash("已跟隨 " + (peer.name || "使用者") + " 的視角");
+    } else {
+      flash("已停止跟隨");
+    }
+  }, [applyFollowViewport, flash]);
+
+  // ══════════════ Module 3／5：網頁連結預覽卡片 ══════════════
+  var handleInsertLink = useCallback(function () {
+    var url = linkUrl.trim();
+    if (!url) { flash("請先貼上網址"); return; }
+    setBusy(true);
+    API.linkCard(url).then(function (res) {
+      setBusy(false);
+      if (res.status >= 400 || !res.body || !res.body.ok) {
+        flash("無法取得預覽：" + JSON.stringify(res.body || {}).slice(0, 140));
+        return;
+      }
+      var card = res.body.card;
+      var api = excalidrawAPI.current;
+      if (!api) { return; }
+      var app = api.getAppState();
+      var zoom = app.zoom ? app.zoom.value : 1;
+      var ox = (app.width || 800) / 2 / zoom - (app.scrollX || 0) - 200;
+      var oy = (app.height || 600) / 2 / zoom - (app.scrollY || 0) - 110;
+
+      var W = 400, H = 180, THUMB_H = 96;
+      var box = {
+        id: "card_" + Date.now(),
+        type: "rectangle",
+        x: ox, y: oy, width: W, height: H, angle: 0,
+        strokeColor: "#ced4da", backgroundColor: "#ffffff",
+        fillStyle: "solid", strokeWidth: 1, strokeStyle: "solid", roughness: 1,
+        opacity: 100, groupIds: [], frameId: null,
+        roundness: { type: 3 }, seed: 1, version: 1, versionNonce: 1,
+        isDeleted: false, updated: Date.now(), link: card.final_url || card.url,
+        locked: false, boundElements: []
+      };
+      var titleEl = {
+        id: box.id + "_t", type: "text",
+        x: ox + 16, y: oy + 12, width: W - 32, height: 28,
+        angle: 0, strokeColor: "#1e1e1e", backgroundColor: "transparent",
+        fillStyle: "solid", strokeWidth: 2, strokeStyle: "solid", roughness: 1,
+        opacity: 100, groupIds: [], frameId: null, roundness: null,
+        seed: 2, version: 1, versionNonce: 2, isDeleted: false, updated: Date.now(),
+        link: null, locked: false, boundElements: [],
+        fontSize: 16, fontFamily: 2, text: card.title || card.url,
+        originalText: card.title || card.url, textAlign: "left",
+        verticalAlign: "top", containerId: null, lineHeight: 1.25, autoResize: true
+      };
+      var descEl = {
+        id: box.id + "_d", type: "text",
+        x: ox + 16, y: oy + 44, width: W - 32, height: 44,
+        angle: 0, strokeColor: "#495057", backgroundColor: "transparent",
+        fillStyle: "solid", strokeWidth: 2, strokeStyle: "solid", roughness: 1,
+        opacity: 100, groupIds: [], frameId: null, roundness: null,
+        seed: 3, version: 1, versionNonce: 3, isDeleted: false, updated: Date.now(),
+        link: null, locked: false, boundElements: [],
+        fontSize: 13, fontFamily: 2, text: card.description || card.site_name || "",
+        originalText: card.description || card.site_name || "", textAlign: "left",
+        verticalAlign: "top", containerId: null, lineHeight: 1.25, autoResize: true
+      };
+      var urlEl = {
+        id: box.id + "_u", type: "text",
+        x: ox + 16, y: oy + H - 30, width: W - 32, height: 20,
+        angle: 0, strokeColor: "#1971c2", backgroundColor: "transparent",
+        fillStyle: "solid", strokeWidth: 2, strokeStyle: "solid", roughness: 1,
+        opacity: 100, groupIds: [], frameId: null, roundness: null,
+        seed: 4, version: 1, versionNonce: 4, isDeleted: false, updated: Date.now(),
+        link: card.final_url || card.url, locked: false, boundElements: [],
+        fontSize: 12, fontFamily: 2, text: card.final_url || card.url,
+        originalText: card.final_url || card.url, textAlign: "left",
+        verticalAlign: "top", containerId: null, lineHeight: 1.25, autoResize: true
+      };
+
+      var newEls = [box, titleEl, descEl, urlEl];
+      // 檔案來源必須是 api.getFiles()（0.17.6 的 this.files）；
+      // app.files 在 0.17.6 不存在 → 縮圖從來沒有真的渲染出來。
+      var files = sceneFiles(api);
+      if (card.image_data_url) {
+        var fileId = "img_" + Date.now();
+        files[fileId] = {
+          id: fileId, mimeType: card.image_mime || "image/png",
+          dataURL: card.image_data_url, created: Date.now()
+        };
+        newEls.push({
+          id: box.id + "_i", type: "image",
+          x: ox + 16, y: oy + 92, width: W - 32, height: THUMB_H - 20,
+          angle: 0, strokeColor: "transparent", backgroundColor: "transparent",
+          fillStyle: "solid", strokeWidth: 2, strokeStyle: "solid", roughness: 1,
+          opacity: 100, groupIds: [], frameId: null, roundness: null,
+          seed: 5, version: 1, versionNonce: 5, isDeleted: false, updated: Date.now(),
+          link: null, locked: false, boundElements: [],
+          fileId: fileId, status: "saved", scale: [1, 1]
+        });
+      }
+
+      var merged = restoreElementsSafe(api.getSceneElements().concat(newEls));
+      api.updateScene({
+        elements: merged,
+        appState: Object.assign({}, app)
+      });
+      // 縮圖檔案必須經 addFiles 灌進 this.files（0.17.6 唯一寫入途徑）
+      addFilesToScene(api, files);
+      setLinkUrl("");
+      flash("已插入連結預覽卡片：" + (card.title || card.url));
+    });
+  }, [linkUrl, flash]);
+
+  // ══════════════ Module 4：外部內容嵌入（YouTube／Figma／Vimeo）═════════════
+  //
+  // Excalidraw 0.17.6 原生支援 embeddable 型別：
+  // 畫布上先顯示灰色占位方塊 → 點選後出現「Click to interact」→ 點擊即渲染 iframe。
+  // 後端負責判識網址並產出符合 Excalidraw 期待的元素（link 放「原始網址」，
+  // Excalidraw 渲染時會自行轉成 embed 網址）。
+  var handleInsertEmbed = useCallback(function () {
+    var url = embedUrl.trim();
+    if (!url) { flash("請先貼上影片或設計檔網址"); return; }
+    setBusy(true);
+    API.insertEmbed(url).then(function (res) {
+      setBusy(false);
+      if (res.status >= 400 || !res.body || !res.body.ok) {
+        flash("無法嵌入：" + ((res.body && res.body.error) || "不支援的網址"));
+        return;
+      }
+      var api = excalidrawAPI.current;
+      if (!api || !res.body.elements || !res.body.elements.length) {
+        flash("嵌入元素建立失敗");
+        return;
+      }
+      var app = api.getAppState();
+      var zoom = app.zoom ? app.zoom.value : 1;
+      var ox = (app.width || 800) / 2 / zoom - (app.scrollX || 0) - 280;
+      var oy = (app.height || 600) / 2 / zoom - (app.scrollY || 0) - 170;
+
+      var newEls = res.body.elements.map(function (el, i) {
+        return Object.assign({}, el, {
+          x: ox + (el.x || 0),
+          y: oy + (el.y || 0),
+          updated: Date.now() + i
+        });
+      });
+      var merged = restoreElementsSafe(api.getSceneElements().concat(newEls));
+      api.updateScene({
+        elements: merged,
+        // 不要再往 appState 塞 files：0.17.6 的 updateScene 忽略它，
+        // 而 this.files 由 addFiles 管理（既有檔案不受影響）。
+        appState: Object.assign({}, app)
+      });
+      setEmbedUrl("");
+      var label = (newEls[0] && newEls[0].customData && newEls[0].customData.label) || "外部內容";
+      flash("已插入 " + label + " 嵌入（點選元素後按提示即可互動）");
+    });
+  }, [embedUrl, flash]);
+
+  // ══════════════ Module 5：待辦清單 / 程式碼區塊 ══════════════
+  // Excalidraw 0.17.6 沒有原生 markdown／待辦／程式碼元素，
+  // 造型取自 Excalidraw Libraries（html-input-elements / code-essentials）。
+  var handleInsertTodo = useCallback(function () {
+    var items = todoText.split("\n").map(function (s) { return s.trim(); })
+      .filter(function (s) { return s.length > 0; });
+    if (!items.length) { flash("請先輸入待辦事項（每行一項）"); return; }
+    var api0 = excalidrawAPI.current;
+    if (!api0) { flash("畫布尚未就緒"); return; }
+    var c0 = canvasCenterScene(api0.getAppState());
+    setBusy(true);
+    API.createTodo({
+      items: items,
+      title: todoTitle.trim(),
+      x: c0.x,
+      y: c0.y
+    }).then(function (res) {
+      setBusy(false);
+      if (res.status >= 400 || !res.body || !res.body.ok) {
+        flash("無法建立待辦清單：" + ((res.body && res.body.error) || "未知錯誤"));
+        return;
+      }
+      var api = excalidrawAPI.current;
+      if (!api) { return; }
+      var app = api.getAppState();
+      var merged = restoreElementsSafe(api.getSceneElements().concat(res.body.elements));
+      api.updateScene({ elements: merged, appState: Object.assign({}, app) });
+      setTodoText(""); setTodoTitle("");
+      flash("已插入待辦清單（" + items.length + " 項）");
+    });
+  }, [todoText, todoTitle, flash]);
+
+  var handleInsertCode = useCallback(function () {
+    if (!codeText.trim()) { flash("請先貼上程式碼"); return; }
+    var api0 = excalidrawAPI.current;
+    if (!api0) { flash("畫布尚未就緒"); return; }
+    var c0 = canvasCenterScene(api0.getAppState());
+    setBusy(true);
+    API.createCodeBlock({
+      code: codeText,
+      x: c0.x,
+      y: c0.y
+    }).then(function (res) {
+      setBusy(false);
+      if (res.status >= 400 || !res.body || !res.body.ok) {
+        flash("無法建立程式碼區塊：" + ((res.body && res.body.error) || "未知錯誤"));
+        return;
+      }
+      var api = excalidrawAPI.current;
+      if (!api) { return; }
+      var app = api.getAppState();
+      var merged = restoreElementsSafe(api.getSceneElements().concat(res.body.elements));
+      api.updateScene({ elements: merged, appState: Object.assign({}, app) });
+      setCodeText("");
+      flash("已插入程式碼區塊");
+    });
+  }, [codeText, flash]);
+
+  // ══════════════ Module 6：多頁 PDF 匯出（依 frame 分頁）══════════════
+  var handleExportPdf = useCallback(function () {
+    var api = excalidrawAPI.current;
+    if (!api) { return; }
+    var els = api.getSceneElements().filter(function (e) { return !e.isDeleted; });
+    if (!els.length) { flash("畫布是空的，沒有可匯出的內容"); return; }
+    setBusy(true);
+    var SCALE = 2;
+    var PADDING = 10;
+    Promise.resolve(window.ExcalidrawLib.exportToCanvas({
+      elements: els,
+      appState: api.getAppState(),
+      // 同 PNG：沒有 files 就會把畫布上的圖片整個丟掉
+      files: sceneFiles(api),
+      exportBackground: true,
+      exportScale: SCALE,
+      exportPadding: PADDING,
+      mimeType: "image/jpeg"
+    })).then(function (canvas) {
+      var minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+      els.forEach(function (e) {
+        minX = Math.min(minX, e.x); minY = Math.min(minY, e.y);
+        maxX = Math.max(maxX, e.x + e.width); maxY = Math.max(maxY, e.y + e.height);
+      });
+      var frames = els.filter(function (e) { return e.type === "frame"; });
+      var regions = frames.length
+        ? frames.map(function (f) {
+            return { x: f.x, y: f.y, w: f.width, h: f.height, name: f.name || "frame" };
+          })
+        : [{ x: minX, y: minY, w: maxX - minX, h: maxY - minY, name: "白板" }];
+      var pages = regions.map(function (r) {
+        var sx = (r.x - minX + PADDING) * SCALE;
+        var sy = (r.y - minY + PADDING) * SCALE;
+        var sw = Math.max(1, Math.round(r.w * SCALE));
+        var sh = Math.max(1, Math.round(r.h * SCALE));
+        // 裁切範圍夾在匯出畫布內
+        sx = Math.max(0, Math.min(sx, canvas.width - 1));
+        sy = Math.max(0, Math.min(sy, canvas.height - 1));
+        sw = Math.max(1, Math.min(sw, canvas.width - sx));
+        sh = Math.max(1, Math.min(sh, canvas.height - sy));
+        var page = document.createElement("canvas");
+        page.width = sw; page.height = sh;
+        page.getContext("2d").drawImage(canvas, sx, sy, sw, sh, 0, 0, sw, sh);
+        return page.toDataURL("image/jpeg", 0.92);
+      });
+      return API.exportPdf(pages, "whiteboard.pdf");
+    }).then(function (res) {
+      setBusy(false);
+      if (!res || res.status >= 400 || !res.blob) {
+        flash("PDF 匯出失敗");
+        return;
+      }
+      downloadBlob(res.blob, "whiteboard.pdf");
+      flash("已匯出多頁 PDF");
+    }).catch(function () {
+      setBusy(false);
+      flash("PDF 匯出失敗");
+    });
+  }, [flash]);
+
+
+  // ══════════════ Module 2：文字高亮（螢光筆）══════════════
+  // Excalidraw 0.17.6 沒有原生高lighter → 以半透明矩形疊在文字下方實作。
+  // 矩形必須插在文字「之前」（渲染順序 = 元素順序），文字才會在上層可讀。
+  var handleHighlight = useCallback(function () {
+    var api = excalidrawAPI.current;
+    if (!api) { return; }
+    var app = api.getAppState();
+    var texts = api.getSceneElements().filter(function (e) {
+      return app.selectedElementIds && app.selectedElementIds[e.id]
+        && !e.isDeleted && e.type === "text";
+    });
+    if (!texts.length) { flash("請先選取要高亮的文字元素"); return; }
+    var stamp = Date.now();
+    var hlMap = {};
+    texts.forEach(function (t, i) {
+      hlMap[t.id] = {
+        id: "hl_" + stamp + "_" + i,
+        type: "rectangle",
+        x: t.x - 3, y: t.y - 2,
+        width: (t.width || 0) + 6, height: (t.height || 0) + 4,
+        angle: 0,
+        strokeColor: "transparent", backgroundColor: "#ffd43b",
+        fillStyle: "solid", strokeWidth: 1, strokeStyle: "solid", roughness: 0,
+        opacity: 45,
+        groupIds: [], frameId: null, roundness: null,
+        seed: 1, version: 1, versionNonce: 1, isDeleted: false,
+        updated: Date.now(), link: null, locked: false, boundElements: []
+      };
+    });
+    var merged = [];
+    api.getSceneElements().forEach(function (e) {
+      if (hlMap[e.id]) { merged.push(hlMap[e.id]); }
+      merged.push(e);
+    });
+    api.updateScene({ elements: restoreElementsSafe(merged) });
+    flash("已高亮 " + texts.length + " 段文字");
+  }, [flash]);
+
+  // ══════════════ Module 5：手繪草稿 → 標準幾何圖形 ══════════════
+  var handleSketchToShapes = useCallback(function () {
+    setBusy(true);
+    API.sketchToShapes().then(function (res) {
+      setBusy(false);
+      if (res.status >= 400 || !res.body || !res.body.ok) {
+        flash("草稿轉換失敗");
+        return;
+      }
+      var proposals = res.body.proposals || [];
+      if (!proposals.length) {
+        flash("沒有可轉換的手繪草稿（形狀不明顯的會略過）");
+        return;
+      }
+      var api = excalidrawAPI.current;
+      if (!api) { return; }
+      var removeIds = proposals.map(function (p) { return p.from_id; });
+      var now = Date.now();
+      var kept = [];
+      api.getSceneElements().forEach(function (e) {
+        if (removeIds.indexOf(e.id) >= 0) {
+          // 刪除必須以 isDeleted + 版本遞增表達：
+          // 單純從場景移除會被伺服器的「只存在於伺服器者保留」規則擋下，刪不掉。
+          var copy = Object.assign({}, e);
+          copy.isDeleted = true;
+          copy.version = (e.version || 1) + 1;
+          copy.updated = now;
+          kept.push(copy);
+        } else {
+          kept.push(e);
+        }
+      });
+      var merged = restoreElementsSafe(kept.concat(res.body.add_elements || []));
+      api.updateScene({ elements: merged });
+      var kinds = proposals.map(function (p) { return p.shape; });
+      flash("已轉換 " + proposals.length + " 個草稿：" + kinds.join("、"));
+    });
+  }, [flash]);
+
+  // ══════════════ Module 3：PDF 匯入（多頁圖片）══════════════
+  var handleImportPdf = useCallback(function (ev) {
+    var file = ev.target.files && ev.target.files[0];
+    if (!file) { return; }
+    if (file.size > 20 * 1024 * 1024) { flash("PDF 超過 20 MB 上限"); ev.target.value = ""; return; }
+    var reader = new FileReader();
+    reader.onload = function () {
+      var base64 = String(reader.result).split(",")[1];
+      setBusy(true);
+      API.importPdf(base64, 120).then(function (res) {
+        setBusy(false);
+        if (res.status >= 400 || !res.body || !res.body.ok) {
+          flash("PDF 匯入失敗：" + JSON.stringify(res.body || {}).slice(0, 140));
+          return;
+        }
+        var api = excalidrawAPI.current;
+        if (!api) { return; }
+        var app = api.getAppState();
+        // 檔案來源必須是 api.getFiles()（0.17.6 的 this.files）
+        var files = sceneFiles(api);
+        var zoom = app.zoom ? app.zoom.value : 1;
+        var ox = (app.width || 800) / 2 / zoom - (app.scrollX || 0) - 220;
+        var oy = (app.height || 600) / 2 / zoom - (app.scrollY || 0) - 200;
+        var stamp = Date.now();
+        var newEls = [];
+        (res.body.pages || []).forEach(function (pg, i) {
+          var fileId = "pdf_" + stamp + "_" + i;
+          files[fileId] = {
+            id: fileId, mimeType: pg.mime || "image/png",
+            dataURL: pg.data_url, created: Date.now()
+          };
+          var w = 380;
+          var ratio = (pg.height || 300) / Math.max(1, pg.width || 400);
+          newEls.push({
+            id: "pdfimg_" + fileId, type: "image",
+            x: ox + i * (w + 30), y: oy, width: w, height: Math.round(w * ratio),
+            angle: 0, strokeColor: "#868e96", backgroundColor: "transparent",
+            fillStyle: "solid", strokeWidth: 1, strokeStyle: "solid", roughness: 1,
+            opacity: 100, groupIds: [], frameId: null, roundness: null,
+            seed: 1, version: 1, versionNonce: 1, isDeleted: false,
+            updated: Date.now(), link: null, locked: false, boundElements: [],
+            fileId: fileId, status: "saved", scale: [1, 1]
+          });
+        });
+        var merged = restoreElementsSafe(api.getSceneElements().concat(newEls));
+        api.updateScene({
+          elements: merged,
+          appState: Object.assign({}, app)
+        });
+        // 圖片檔案必須經 addFiles 灌進 this.files（0.17.6 唯一寫入途徑）。
+        // 先 updateScene 再 addFiles：順序反了，渲染快取不會重建。
+        addFilesToScene(api, files);
+        flash("已匯入 PDF：" + newEls.length + " 頁");
+      });
+    };
+    reader.readAsDataURL(file);
+    ev.target.value = "";
+  }, [flash]);
+
+  var onApiReady = useCallback(function (api) {
+    excalidrawAPI.current = api;
+    // 除錯用：讓瀏覽器主控台（與自動化檢查）可以查詢實際場景
+    try { window.__wbExcalidraw = api; } catch (err) { /* ignore */ }
+    setApiReady(true);
+    // 開關初始狀態必須讀取 Excalidraw 實際狀態，
+    // 否則 UI 顯示的「網格：開／吸附：開」可能與實際不符。
+    var initialApp = api.getAppState();
+    setGridOn(!!initialApp.gridSize);
+    setSnapOn(!!initialApp.objectsSnapModeEnabled);
+    loadState();
+  }, [loadState]);
+
+  var moreMenu = h("ul", { id: "more-menu", popover: "auto", "aria-label": "更多操作" },
+    h("li", null, h("button", { type: "button", onClick: function () {
+      document.getElementById("more-menu").hidePopover();
+      handleAutoClassify();
+    } }, "自動歸類便利貼")),
+    h("li", null, h("button", { type: "button", onClick: function () {
+      document.getElementById("more-menu").hidePopover();
+      handleExport();
+    } }, "一鍵轉成品")),
+    h("li", null, h("button", { type: "button", onClick: function () {
+      document.getElementById("more-menu").hidePopover();
+      window.open("/canvas", "_blank");
+    } }, "開啟成品預覽"))
+  );
+
+
+  // 右側功能面板（Module 1／4／5／6）
+  var dockPanel = (function () {
+    if (dockTab === "view") {
+      return h("div", null,
+        h("div", { className: "dock-section" },
+          h("h3", { className: "dock-title" }, "視角導航"),
+          h("div", { className: "dock-row" },
+            h("button", { type: "button", className: "btn", onClick: handleZoomFit }, "縮放至適合畫面"),
+            h("button", { type: "button", className: "btn", onClick: handleZoomSelection }, "縮放至選取範圍")),
+          h("p", { className: "dock-note" }, "縮放範圍 10%–400%；空白鍵拖曳平移；滾輪縮放。")),
+        h("div", { className: "dock-section" },
+          h("h3", { className: "dock-title" }, "輔助"),
+          h("div", { className: "dock-row" },
+            h("button", {
+              type: "button", className: "btn" + (gridOn ? " primary" : ""),
+              onClick: handleToggleGrid, "aria-pressed": gridOn ? "true" : "false"
+            }, gridOn ? "網格：開" : "網格：關"),
+            h("button", {
+              type: "button", className: "btn" + (snapOn ? " primary" : ""),
+              onClick: handleToggleSnap, "aria-pressed": snapOn ? "true" : "false"
+            }, snapOn ? "吸附：開" : "吸附：關"),
+            h("button", {
+              type: "button", className: "btn" + (minimapOn ? " primary" : ""),
+              onClick: handleToggleMinimap, "aria-pressed": minimapOn ? "true" : "false"
+            }, minimapOn ? "小地圖：開" : "小地圖：關")),
+          h("p", { className: "dock-note" }, "「吸附」對應 Excalidraw 的對齊輔助線（拖曳時自動貼齊其他物件）。")),
+        h("div", { className: "dock-section" },
+          h("h3", { className: "dock-title" }, "協作"),
+          h("p", { className: "dock-note" },
+            "在線協作者：" + presences.length + " 人（含自己）。游標會即時顯示在畫布上。")),
+        h("div", { className: "dock-section" },
+          h("h3", { className: "dock-title" }, "固定入口"),
+          h("p", { className: "dock-note" },
+            "以下為固定網址（port 固定 18790，不隨 Gateway 重啟改變）。Control UI 的「入口」頁另有隨機 listen port，會變動。"),
+          h("div", { className: "dock-row" },
+            FIXED_ENTRIES.map(function (entry) {
+              return h("button", {
+                key: entry.label,
+                type: "button",
+                className: "btn",
+                title: "複製 " + entry.url,
+                onClick: function () { handleCopyEntry(entry.url); }
+              }, entry.label + "：複製網址");
+            })),
+          h("p", { className: "dock-note" },
+            FIXED_ENTRIES.map(function (e) { return e.url; }).join("　"))),
+        h("div", { className: "dock-section" },
+          h("h3", { className: "dock-title" }, "Control UI 入口（現行）"),
+          h("p", { className: "dock-note" },
+            "Control UI「入口」頁用的 Portal 網址，其 hostname／port／token 每次 Gateway 重啟都會變，"
+            + "由自癒服務自動重開並更新下方的現行網址。若顯示「尚未取得」，按右鍵重新整理或等待一分鐘。"),
+          portalUrl
+            ? h("div", null,
+                h("div", { className: "dock-row" },
+                  h("button", {
+                    type: "button", className: "btn",
+                    title: "複製 " + portalUrl.url,
+                    onClick: function () { handleCopyEntry(portalUrl.url); }
+                  }, "複製現行入口網址"),
+                  h("button", {
+                    type: "button", className: "btn",
+                    onClick: function () { loadPortalUrl(); }
+                  }, "重新取得")),
+                h("p", { className: "dock-note" }, portalUrl.url),
+                portalUrl.updatedAt
+                  ? h("p", { className: "dock-note" }, "更新時間：" + portalUrl.updatedAt)
+                  : null)
+            : h("p", { className: "dock-note" }, "尚未取得現行入口網址。"))
+      );
+    }
+    if (dockTab === "templates") {
+      return h("div", null,
+        h("div", { className: "dock-section" },
+          h("h3", { className: "dock-title" }, "範本庫"),
+          h("div", { className: "tpl-grid" },
+            templates.map(function (tpl) {
+              return h("button", {
+                key: tpl.id, type: "button", className: "tpl-card",
+                onClick: function () { handleInsertTemplate(tpl); }
+              },
+                h("span", { className: "tpl-emoji", "aria-hidden": "true" }, tpl.emoji),
+                h("span", { className: "tpl-name" }, tpl.name),
+                h("span", { className: "tpl-desc" }, tpl.desc));
+            })),
+          h("p", { className: "dock-note" }, "點擊範本會插入到畫布中央，可再自由編輯。")),
+        h("div", { className: "dock-section" },
+          h("h3", { className: "dock-title" }, "網頁連結預覽"),
+          h("input", {
+            className: "dock-input", type: "url", value: linkUrl,
+            placeholder: "https://example.com/文章",
+            "aria-label": "要轉成預覽卡片的網址",
+            onChange: function (e) { setLinkUrl(e.target.value); }
+          }),
+          h("div", { className: "dock-row", style: { marginTop: ".4rem" } },
+            h("button", { type: "button", className: "btn primary", onClick: handleInsertLink }, "插入預覽卡片")),
+          h("p", { className: "dock-note" }, "抓取標題、摘要與縮圖；僅允許公開網址（內部位址會被拒絕）。")),
+        h("div", { className: "dock-section" },
+          h("h3", { className: "dock-title" }, "Markdown 轉圖"),
+          h("div", { className: "dock-row" },
+            h("button", { type: "button", className: "btn", onClick: handleInsertMarkdown }, "貼上 Markdown")),
+          h("p", { className: "dock-note" }, "支援 # 標題、- [ ] 待辦清單、- 項目與程式碼區塊。"))
+      );
+    }
+    if (dockTab === "history") {
+      return h("div", null,
+        h("div", { className: "dock-section" },
+          h("h3", { className: "dock-title" }, "版本歷史"),
+          h("div", { className: "dock-row" },
+            h("button", { type: "button", className: "btn", onClick: loadSnapshots }, "重新整理")),
+          snapshots.length === 0
+            ? h("p", { className: "dock-note" }, "尚無快照。每次 AI 改板與強制覆蓋都會自動建立。")
+            : snapshots.map(function (snap) {
+                var d = new Date(snap.mtime * 1000);
+                return h("div", { key: snap.name, className: "snap-item" },
+                  h("div", { className: "snap-meta" },
+                    h("div", { className: "snap-name" }, snap.name.replace("board_", "").replace(".json", "")),
+                    h("div", { className: "snap-sub" },
+                      "rev " + snap.revision + "・" + snap.element_count + " 個元素・"
+                      + d.toLocaleString("zh-TW", { hour12: false }))),
+                  h("button", {
+                    type: "button", className: "btn", onClick: function () { handleRestoreSnapshot(snap); }
+                  }, "還原"));
+              }),
+          h("p", { className: "dock-note" }, "還原前會先保存現況，仍可再還原回來。"))
+      );
+    }
+    if (dockTab === "export") {
+      return h("div", null,
+        h("div", { className: "dock-section" },
+          h("h3", { className: "dock-title" }, "圖像"),
+          h("div", { className: "dock-row" },
+            h("button", { type: "button", className: "btn", onClick: handleExportPng }, "PNG"),
+            h("button", { type: "button", className: "btn", onClick: handleExportSvg }, "SVG"),
+            h("button", { type: "button", className: "btn primary", onClick: handleExportPdf }, "多頁 PDF")),
+          h("p", { className: "dock-note" }, "PDF 會以每個 Frame 為一頁分頁；沒有 Frame 時輸出單頁。")),
+        h("div", { className: "dock-section" },
+          h("h3", { className: "dock-title" }, "Excalidraw 原生檔"),
+          h("div", { className: "dock-row" },
+            h("button", { type: "button", className: "btn primary", onClick: handleExportExcalidraw }, "匯出 .excalidraw")),
+          h("label", { className: "dock-label", htmlFor: "wb-import-excalidraw", style: { marginTop: ".4rem" } }, "匯入 .excalidraw 檔案"),
+          h("input", {
+            id: "wb-import-excalidraw", className: "dock-input", type: "file",
+            accept: ".excalidraw,application/json",
+            onChange: handleImportExcalidraw
+          }),
+          h("p", { className: "dock-note" }, "匯出的檔案可直接用 Excalidraw 開啟編輯；匯入只新增內容，既有元素不會被覆蓋（匯入元素會平移到畫布右側）。")),
+        h("div", { className: "dock-section" },
+          h("h3", { className: "dock-title" }, "結構化"),
+          h("div", { className: "dock-row" },
+            h("button", { type: "button", className: "btn", onClick: handleExportJson }, "JSON"),
+            h("button", { type: "button", className: "btn", onClick: handleExportMarkdown }, "Markdown")),
+          h("p", { className: "dock-note" }, "JSON 包含完整元素與語意拓撲；Markdown 為分區與流程大綱。")),
+        h("div", { className: "dock-section" },
+          h("h3", { className: "dock-title" }, "外部任務系統"),
+          h("div", { className: "dock-row" },
+            h("button", {
+              type: "button", className: "btn",
+              onClick: function () {
+                API.exportExternal("jira").then(function (res) {
+                  if (!res || !res.payload) { flash("Jira payload 產生失敗"); return; }
+                  downloadBlob(
+                    new Blob([JSON.stringify(res.payload, null, 2)], { type: "application/json" }),
+                    "jira-issue.json"
+                  );
+                  flash("已產生 Jira 建立議題 payload");
+                });
+              }
+            }, "Jira payload"),
+            h("button", {
+              type: "button", className: "btn",
+              onClick: function () {
+                API.exportExternal("redmine").then(function (res) {
+                  if (!res || !res.payload) { flash("Redmine payload 產生失敗"); return; }
+                  downloadBlob(
+                    new Blob([JSON.stringify(res.payload, null, 2)], { type: "application/json" }),
+                    "redmine-issue.json"
+                  );
+                  flash("已產生 Redmine 建立議題 payload");
+                });
+              }
+            }, "Redmine payload")),
+          h("p", { className: "dock-note" }, "產生建立議題用的 payload（不主動送出）；Redmine／Jira 的 webhook 可反向呼叫 /api/board/webhook/external 建立白板評論。")),
+        h("div", { className: "dock-section" },
+          h("h3", { className: "dock-title" }, "成品"),
+          h("div", { className: "dock-row" },
+            h("button", { type: "button", className: "btn primary", onClick: handleExport }, "一鍵轉成品"),
+            h("button", {
+              type: "button", className: "btn",
+              onClick: function () { window.open("/canvas", "_blank"); }
+            }, "開啟預覽")))
+      );
+    }
+    if (dockTab === "tools") {
+      return h("div", null,
+        h("div", { className: "dock-section" },
+          h("h3", { className: "dock-title" }, "文字高亮"),
+          h("div", { className: "dock-row" },
+            h("button", { type: "button", className: "btn primary", onClick: handleHighlight }, "高亮選取文字")),
+          h("p", { className: "dock-note" }, "選取文字元素後按鈕，即在半透明黃色底上標示（Excalidraw 0.17.6 無原生高lighter）。")),
+        h("div", { className: "dock-section" },
+          h("h3", { className: "dock-title" }, "草稿轉標準圖形"),
+          h("div", { className: "dock-row" },
+            h("button", { type: "button", className: "btn", onClick: handleSketchToShapes }, "手繪 → 矩形／橢圓／菱形")),
+          h("p", { className: "dock-note" }, "自動判定手繪最接近的幾何圖形；形狀不明顯的會略過，轉換後仍可用復原。")),
+        h("div", { className: "dock-section" },
+          h("h3", { className: "dock-title" }, "待辦清單"),
+          h("label", { className: "dock-label", htmlFor: "wb-todo-title" }, "標題（可留白）"),
+          h("input", {
+            id: "wb-todo-title", className: "dock-input", type: "text",
+            value: todoTitle,
+            placeholder: "今日待辦",
+            onChange: function (e) { setTodoTitle(e.target.value); }
+          }),
+          h("label", { className: "dock-label", htmlFor: "wb-todo-items" }, "項目（每行一項）"),
+          h("textarea", {
+            id: "wb-todo-items", className: "dock-input", rows: 4,
+            value: todoText,
+            placeholder: "買牛奶\n寫報告\n寄信",
+            onChange: function (e) { setTodoText(e.target.value); }
+          }),
+          h("div", { className: "dock-row", style: { marginTop: ".4rem" } },
+            h("button", { type: "button", className: "btn primary", onClick: handleInsertTodo }, "插入待辦清單")),
+          h("p", { className: "dock-note" }, "勾選框造型取自 Excalidraw Libraries 的 html-input-elements；Excalidraw 原生沒有待辦元素。")),
+        h("div", { className: "dock-section" },
+          h("h3", { className: "dock-title" }, "程式碼區塊"),
+          h("label", { className: "dock-label", htmlFor: "wb-code-text" }, "程式碼"),
+          h("textarea", {
+            id: "wb-code-text", className: "dock-input", rows: 5,
+            value: codeText,
+            placeholder: "def hello():\n    print('hi')",
+            onChange: function (e) { setCodeText(e.target.value); }
+          }),
+          h("div", { className: "dock-row", style: { marginTop: ".4rem" } },
+            h("button", { type: "button", className: "btn primary", onClick: handleInsertCode }, "插入程式碼區塊")),
+          h("p", { className: "dock-note" }, "使用 Cascadia 等寬字體；外框取自 Libraries 的 code-essentials；程式碼不自動換行以保留縮排。")),
+        h("div", { className: "dock-section" },
+          h("h3", { className: "dock-title" }, "外部內容嵌入"),
+          h("label", { className: "dock-label", htmlFor: "wb-embed-url" }, "影片／設計檔網址"),
+          h("input", {
+            id: "wb-embed-url", className: "dock-input", type: "url",
+            value: embedUrl,
+            placeholder: "https://www.youtube.com/watch?v=…",
+            onChange: function (e) { setEmbedUrl(e.target.value); }
+          }),
+          h("div", { className: "dock-row", style: { marginTop: ".4rem" } },
+            h("button", { type: "button", className: "btn primary", onClick: handleInsertEmbed }, "嵌入到畫布")),
+          h("p", { className: "dock-note" }, "支援 YouTube、Figma、Vimeo。插入後點選灰色方塊，出現「Click to interact」提示後點擊即可在畫布內操作。")),
+        h("div", { className: "dock-section" },
+          h("h3", { className: "dock-title" }, "Excalidraw 原生檔匯入"),
+          h("button", {
+            type: "button", className: "btn primary",
+            onClick: function () {
+              var el = document.getElementById("wb-import-excalidraw");
+              if (el) { el.click(); }
+              else { flash("請切到「匯出」分頁選擇檔案"); }
+            }
+          }, "選擇 .excalidraw 檔案"),
+          h("p", { className: "dock-note" }, "匯入既有 Excalidraw 圖檔；只新增不覆蓋，圖片檔案會一併保留。")),
+        h("div", { className: "dock-section" },
+          h("h3", { className: "dock-title" }, "PDF 匯入（多頁圖片）"),
+          h("input", {
+            className: "dock-input", type: "file", accept: "application/pdf,.pdf",
+            "aria-label": "選擇要匯入的 PDF",
+            onChange: handleImportPdf
+          }),
+          h("p", { className: "dock-note" }, "逐頁轉成圖片並排入畫布；上限 20 MB、30 頁。"))
+      );
+    }
+    // comments
+    return h("div", null,
+      h("div", { className: "dock-section" },
+        h("h3", { className: "dock-title" }, "新增評論"),
+        h("label", { className: "dock-label", htmlFor: "wb-cmt-title" }, "主旨"),
+        h("input", {
+          id: "wb-cmt-title", className: "dock-input", type: "text",
+          value: commentTitle,
+          placeholder: "例：這個數字要更新",
+          onChange: function (e) { setCommentTitle(e.target.value); }
+        }),
+        h("label", { className: "dock-label", htmlFor: "wb-cmt-body", style: { marginTop: ".35rem" } }, "內容（可用 @提及）"),
+        h("textarea", {
+          id: "wb-cmt-body", className: "dock-input dock-textarea",
+          value: commentBody,
+          placeholder: "請 @OpenClaw 檢查這段數字",
+          onChange: function (e) { setCommentBody(e.target.value); }
+        }),
+        h("label", { className: "dock-label", htmlFor: "wb-cmt-vote", style: { marginTop: ".35rem" } }, "投票選項（選填，逗號分隔）"),
+        h("input", {
+          id: "wb-cmt-vote", className: "dock-input", type: "text",
+          value: commentVote, placeholder: "方案 A, 方案 B",
+          onChange: function (e) { setCommentVote(e.target.value); }
+        }),
+        h("label", { className: "dock-label", htmlFor: "wb-cmt-timer", style: { marginTop: ".35rem" } }, "倒數分鐘（選填）"),
+        h("input", {
+          id: "wb-cmt-timer", className: "dock-input", type: "number", min: "1",
+          value: commentTimer, placeholder: "5",
+          onChange: function (e) { setCommentTimer(e.target.value); }
+        }),
+        h("div", { className: "dock-row", style: { marginTop: ".5rem" } },
+          h("button", { type: "button", className: "btn primary", onClick: handleCreateDiscussion }, "建立並釘選"))),
+      h("div", { className: "dock-section" },
+        h("h3", { className: "dock-title" }, "討論串（" + threads.length + "）"),
+        threads.length === 0
+          ? h("p", { className: "dock-note" }, "尚無評論。建立後會在畫布上出現編號釘選。")
+          : threads.map(function (t, i) {
+              var remaining = t.timer
+                ? Math.max(0, Math.round(t.timer.ends_at - Date.now() / 1000))
+                : null;
+              var mm = remaining === null ? "" : String(Math.floor(remaining / 60));
+              var ss = remaining === null ? "" : String(remaining % 60);
+              return h("div", {
+                key: t.id,
+                className: "thread" + (t.status === "resolved" ? " resolved" : "")
+              },
+                h("div", { className: "thread-head" },
+                  h("span", { className: "chip-mini" }, "#" + (i + 1)),
+                  h("span", { className: "thread-title" }, t.title || "（無主旨）"),
+                  remaining !== null
+                    ? h("span", { className: "timer-pill" }, "⏱ " + mm + ":" + ss)
+                    : null),
+                t.body ? h("p", { className: "thread-body" }, t.body) : null,
+                (t.mentions || []).length
+                  ? h("div", { className: "dock-row" },
+                      t.mentions.map(function (m, j) {
+                        return h("span", { key: j, className: "chip-mini" }, "@" + m);
+                      }))
+                  : null,
+                h("div", { className: "reactions" },
+                  ["👍", "👎", "🎯", "❗", "🚀"].map(function (emo) {
+                    var count = (t.reactions || {})[emo] || 0;
+                    return h("button", {
+                      key: emo, type: "button",
+                      className: "react-btn" + (count > 0 ? " on" : ""),
+                      onClick: function () { handleReact(t, emo); }
+                    }, emo + (count > 0 ? " " + count : ""));
+                  })),
+                t.vote
+                  ? h("div", null,
+                      h("div", { className: "thread-meta" }, "投票：" + t.vote.question),
+                      h("div", { className: "vote-row" },
+                        t.vote.options.map(function (opt) {
+                          var c = (t.vote.counts || {})[opt] || 0;
+                          return h("button", {
+                            key: opt, type: "button", className: "vote-btn",
+                            onClick: function () { handleVote(t, opt); }
+                          }, opt + "（" + c + "）");
+                        })))
+                  : null,
+                (t.replies || []).length
+                  ? h("div", { className: "thread-replies" },
+                      t.replies.map(function (r) {
+                        return h("div", { key: r.id, className: "thread-reply" },
+                          h("strong", null, r.author + "："), r.body);
+                      }))
+                  : null,
+                h("div", { className: "dock-row", style: { marginTop: ".35rem" } },
+                  h("input", {
+                    className: "dock-input", type: "text",
+                    value: replyDraft[t.id] || "",
+                    placeholder: "回覆…",
+                    "aria-label": "回覆此討論串",
+                    onChange: function (e) {
+                      var val = e.target.value;
+                      setReplyDraft(function (prev) {
+                        var next = Object.assign({}, prev);
+                        next[t.id] = val;
+                        return next;
+                      });
+                    },
+                    onKeyDown: function (e) {
+                      if (e.key === "Enter") { e.preventDefault(); handleReply(t.id); }
+                    }
+                  }),
+                  h("button", { type: "button", className: "btn", onClick: function () { handleReply(t.id); } }, "送出")),
+                h("div", { className: "dock-row", style: { marginTop: ".25rem" } },
+                  h("button", {
+                    type: "button", className: "btn" + (t.status === "resolved" ? "" : " primary"),
+                    onClick: function () { handleResolve(t); }
+                  }, t.status === "resolved" ? "重新開啟" : "標記已解決"))
+              );
+            }))
+    );
+  })();
+
+  var dockTabs = [
+    { id: "view", label: "視角" },
+    { id: "templates", label: "範本" },
+    { id: "history", label: "歷史" },
+    { id: "export", label: "匯出" },
+    { id: "tools", label: "工具" },
+    { id: "comments", label: "評論" }
+  ];
+
+  return h("div", { className: "app" + (dockOpen ? " dock-open" : "") },
+    h("div", { className: "topbar" },
+      h("span", { className: "status" },
+        h("span", { className: "dot" + (busy ? " busy" : "") + (failed ? " error" : ""), "aria-hidden": "true" }),
+        h("span", { className: "status-text", role: "status", "aria-live": "polite" }, statusMsg)
+      ),
+      h("span", { className: "spacer" }),
+      h("span", { className: "chip", title: "白板版本號" }, "rev " + revision),
+      h("button", { type: "button", className: "btn primary", onClick: handleExport }, "轉成品"),
+      h("button", {
+        type: "button", className: "btn",
+        "aria-expanded": dockOpen ? "true" : "false",
+        "aria-controls": "wb-dock",
+        onClick: function () { setDockOpen(function (v) { return !v; }); }
+      }, dockOpen ? "收合面板" : "功能面板"),
+      h("button", {
+        type: "button", className: "btn",
+        title: "重新載入伺服器上的白板內容",
+        onClick: function () {
+          hydrating.current = true;
+          loadFailedRef.current = false;
+          loadState().catch(function () {});
+        }
+      }, "重新載入"),
+      followId
+        ? h("button", {
+            type: "button", className: "btn primary",
+            title: "點擊其他使用者的名稱即可跟隨其視角",
+            onClick: function () {
+              var peer = presences.filter(function (p) { return p.client_id === followId; })[0];
+              if (peer) { toggleFollow(peer); } else { setFollowId(null); followIdRef.current = null; }
+            }
+          }, "⤷ 跟隨中（" + ((presences.filter(function (p) { return p.client_id === followId; })[0] || {}).name || "使用者") + "）· 停止")
+        : null,
+      h("button", { type: "button", className: "btn", popovertarget: "more-menu", "aria-label": "更多操作" }, "更多")
+    ),
+    moreMenu,
+    h("aside", { className: "dock", id: "wb-dock", "aria-label": "白板功能面板" },
+      h("div", { className: "dock-tabs", role: "tablist" },
+        dockTabs.map(function (t) {
+          return h("button", {
+            key: t.id, type: "button", className: "dock-tab", role: "tab",
+            "aria-selected": dockTab === t.id ? "true" : "false",
+            onClick: function () { setDockTab(t.id); }
+          }, t.label);
+        })),
+      h("div", { className: "dock-body", role: "tabpanel" }, dockPanel)),
+    conflict
+      ? h("div", { className: "banner", role: "alert" },
+          h("span", null,
+            "白板已被其他端更新"
+            + (conflict.revision ? "（rev " + conflict.revision + "）" : "")
+            + "，自動同步已暫停（本機修改尚未送出）"),
+          h("button", { type: "button", className: "btn", onClick: handleForceOverwrite }, "以本機內容覆蓋"),
+          h("button", { type: "button", className: "btn", onClick: handleReload }, "重新載入（捨棄本機修改）"))
+      : null,
+    h("div", { className: "canvas-host", onPointerMove: handlePointerMove },
+      h(ExcalidrawLib.Excalidraw, {
+        excalidrawAPI: onApiReady,
+        onChange: handleChange,
+        langCode: "zh-TW",
+        initialData: { appState: { viewBackgroundColor: "#f8f9fa" } }
+      }),
+      h(OverlayLayer, {
+        apiRef: excalidrawAPI,
+        threads: threads,
+        presences: presences,
+        clientId: clientIdRef.current,
+        followId: followId,
+        activeThreadId: activeThreadId,
+        onSelectThread: function (id) {
+          setActiveThreadId(id);
+          setDockTab("comments");
+          setDockOpen(true);
+        },
+        onFollow: toggleFollow
+      }),
+      minimapOn
+        ? h("div", { className: "minimap" },
+            h("span", { className: "minimap-title" }, "小地圖"),
+            h(MiniMapView, { data: miniData, apiRef: excalidrawAPI, onJump: handleMiniJump }))
+        : null
+    ),
+    h("form", {
+      className: "composer",
+      onSubmit: function (e) { e.preventDefault(); handleAsk(); }
+    },
+      queue.length > 0
+        ? h("div", { className: "queue-row" },
+            h("span", null, "待批次處理評論：" + queue.length + " 則（已綁定局部物件）"),
+            h("span", { className: "spacer" }),
+            h("button", { type: "button", className: "btn ghost", onClick: function () { setQueue([]); } }, "清空"),
+            h("button", { type: "button", className: "btn primary", onClick: handleFlush }, "全部送出給 AI"))
+        : null,
+      h("div", { className: "composer-inner" },
+        h("span", { className: "chip" }, selectedIds.length > 0 ? "已框選 " + selectedIds.length + " 項" : "全白板模式"),
+        h("input", {
+          type: "text",
+          value: prompt,
+          onChange: function (e) { setPrompt(e.target.value); },
+          placeholder: selectedIds.length > 0
+            ? "針對框選的物件下指令（例如：延伸列出 3 個階段交付物、轉成時間軸）…"
+            : "Ask OpenClaw：在白板上畫出系統架構圖、建立專案時間軸看板…",
+          "aria-label": "對 OpenClaw 下指令"
+        }),
+        h("button", { type: "button", className: "btn", onClick: handlePin, title: "先釘上評論，稍後與其他區塊一起批次送出" }, "加入佇列"),
+        h("button", { type: "submit", className: "btn primary", disabled: busy }, "Ask OpenClaw")
+      )
+    ),
+    h("div", { id: "toast", popover: "auto", role: "status", "aria-live": "polite" }, toast)
+  );
+}
+
+var root = ReactDOM.createRoot(document.getElementById("root"));
+root.render(h(WhiteboardApp));
+</script>
+</body>
+</html>

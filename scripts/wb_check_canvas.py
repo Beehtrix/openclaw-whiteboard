@@ -1,0 +1,130 @@
+#!/usr/bin/env python3
+"""唯讀驗證 data/canvas_output.html：結構、必備標記、資料一致性。"""
+import json
+import re
+import sys
+from html.parser import HTMLParser
+from pathlib import Path
+
+DATA = Path(Path(__file__).resolve().parent.parent) / "data"
+HTML = DATA / "canvas_output.html"
+VOID = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link",
+        "meta", "param", "source", "track", "wbr"}
+
+
+class Checker(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.stack = []
+        self.errors = []
+        self.ids = []
+        self.node_ids = []
+        self.th_scope = 0
+        self.th = 0
+        self.tr = 0
+        self.li = 0
+        self.sections = 0
+        self.articles = 0
+        self.tables = 0
+        self.forms = 0
+        self.fieldsets = 0
+        self.labels = 0
+        self.inputs = 0
+
+    def handle_starttag(self, tag, attrs):
+        a = dict(attrs)
+        if "id" in a:
+            self.ids.append(a["id"])
+        if "data-node-id" in a:
+            self.node_ids.append(a["data-node-id"])
+        if tag == "th":
+            self.th += 1
+            if a.get("scope"):
+                self.th_scope += 1
+        if tag == "tr":
+            self.tr += 1
+        if tag == "li":
+            self.li += 1
+        if tag == "section":
+            self.sections += 1
+        if tag == "article":
+            self.articles += 1
+        if tag == "table":
+            self.tables += 1
+        if tag == "form":
+            self.forms += 1
+        if tag == "fieldset":
+            self.fieldsets += 1
+        if tag == "label":
+            self.labels += 1
+        if tag == "input":
+            self.inputs += 1
+        if tag not in VOID:
+            self.stack.append(tag)
+
+    def handle_endtag(self, tag):
+        if tag in VOID:
+            return
+        if not self.stack:
+            self.errors.append("多餘結束標籤 </%s>" % tag)
+            return
+        if self.stack[-1] == tag:
+            self.stack.pop()
+        else:
+            if tag in self.stack:
+                while self.stack and self.stack[-1] != tag:
+                    self.errors.append("未閉合 <%s> (遇 </%s>)" % (self.stack.pop(), tag))
+                self.stack.pop()
+            else:
+                self.errors.append("多餘結束標籤 </%s>" % tag)
+
+
+html_text = HTML.read_text(encoding="utf-8")
+topo_path = Path(sys.argv[1]) if len(sys.argv) > 1 else (DATA / "board_topology.json")
+topo = json.loads(topo_path.read_text(encoding="utf-8"))
+c = Checker()
+c.feed(html_text)
+c.close()
+
+print("bytes:", len(html_text.encode("utf-8")))
+print("unclosed_stack:", c.stack)
+print("parse_errors:", c.errors[:10])
+print("counts: section=%d article=%d li=%d table=%d thead_th=%d th_with_scope=%d tr=%d form=%d fieldset=%d label=%d input=%d"
+      % (c.sections, c.articles, c.li, c.tables, c.th, c.th_scope, c.tr, c.forms,
+         c.fieldsets, c.labels, c.inputs))
+print("unique_node_ids:", len(set(c.node_ids)), "total_node_elements:", len(c.node_ids))
+
+markers = {
+    "role=region": 'role="region"',
+    "tabindex=0": 'tabindex="0"',
+    "aria-label": 'aria-label="白板成果報告主內容"',
+    "status_live": 'aria-live="polite"',
+    "semantic_table": "<table class=\"inventory\">",
+    "thead": "<thead>",
+    "th_scope": 'scope="col"',
+    "container_query": "@container (width < 600px)",
+    "label_var": "var(--label-n)",
+    "label_rule": "td::before",
+    "balance": "text-wrap: balance",
+    "pretty": "text-wrap: pretty",
+    "view_transition": "document.startViewTransition",
+    "vt_class": "view-transition-class: node-card",
+    "reduced_motion": "prefers-reduced-motion: reduce",
+    "subgrid_or_grid": "display: grid",
+}
+missing = [k for k, v in markers.items() if v not in html_text]
+print("missing_markers:", missing)
+
+leftover = re.findall(r"\{\{[^}]*\}\}", html_text)
+print("unresolved_placeholders:", sorted(set(leftover))[:5])
+
+names = []
+for node in topo.get("nodes", []):
+    _t = (node.get("text") or "").strip()
+    names.append(_t.splitlines()[0].strip() if _t else "（未命名節點）")
+missing_names = [n for n in names if n and n not in html_text]
+print("missing_node_names:", missing_names)
+sec_titles = [s.get("title") for s in topo.get("sections", [])]
+print("section_titles_in_html:", [t for t in sec_titles if t and t in html_text])
+print("revision_in_html:", ("revision %s" % topo.get("revision")) in html_text or str(topo.get("revision")) in html_text)
+print("ok:", not c.stack and not c.errors and not missing and not leftover and not missing_names)

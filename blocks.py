@@ -1,0 +1,377 @@
+"""待辦清單與程式碼區塊元素（Excalidraw 無原生富文字塊，自製）。
+
+為什麼自製
+----------
+Excalidraw 0.17.6 **沒有** markdown／待辦清單／程式碼區塊（UMD bundle 實測
+`markdown` 關鍵字出現 0 次），只有矩形、線、橢圓、文字等基本圖元。
+因此這兩種「塊」以既有圖元組合而成。
+
+造型來源（網路搜尋結果，MIT 授權的 Excalidraw Libraries）
+--------------------------------------------------------
+- **待辦清單勾選框**：marwinburesch/html-input-elements 的 `chekbox` 項目
+  —— 矩形 + 兩條白線構成的勾號（綠底 `#12b886`）。
+- **程式碼區塊外框**：cengizhanparlak/code-essentials 的 `long code block`
+  —— 外層矩形 + 左側黑色窄條（行號欄）。
+
+本模組沿用同樣的配色與比例，並補上兩件 library 沒有的東西：
+- 可被 AI 與 UI 直接建立（元素 id 與 customData 有穩定結構）；
+- 程式碼用 Excalidraw 的 **Cascadia 等寬字體**（fontFamily 3），
+  行高比例 1.2（bundle 實測 Virgil 1.25 / Helvetica 1.15 / Cascadia 1.2）。
+"""
+
+from __future__ import annotations
+
+from typing import Any, Dict, List, Optional, Sequence
+
+from elements import (
+    DEFAULT_LINE_HEIGHT,
+    _char_width,
+    measure_text,
+    rectangle,
+    stable_seed,
+    text,
+)
+
+# ── 待辦清單 ───────────────────────────────────────────────────────
+TODO_CHECKBOX_SIZE = 18
+TODO_ROW_HEIGHT = 30
+TODO_PADDING = 16
+TODO_CONTAINER_BG = "#ffffff"
+TODO_CONTAINER_STROKE = "#1e1e1e"
+TODO_CHECKED_BG = "#12b886"      # library: html-input-elements / chekbox
+TODO_UNCHECKED_BG = "#ffffff"
+TODO_UNCHECKED_STROKE = "#868e96"
+TODO_CHECK_MARK_STROKE = "#ffffff"
+TODO_FONT_SIZE = 16
+
+# ── 程式碼區塊 ─────────────────────────────────────────────────────
+CODE_BG = "#1e1e1e"
+CODE_STROKE = "#343a40"
+CODE_GUTTER_BG = "#000000"        # library: code-essentials / long code block
+CODE_GUTTER_TEXT = "#868e96"
+CODE_TEXT_COLOR = "#f8f9fa"
+CODE_FONT_SIZE = 14
+CODE_FONT_FAMILY = 3              # Cascadia（等寬）
+CODE_LINE_HEIGHT = 1.2            # bundle 實測：Cascadia 的行高比例
+CODE_PADDING = 14
+CODE_GUTTER_WIDTH = 34
+CODE_MIN_WIDTH = 240.0
+
+
+def _line(
+    el_id: str,
+    x: float,
+    y: float,
+    width: float,
+    height: float,
+    points: Sequence[Sequence[float]],
+    stroke_color: str,
+    stroke_width: int = 2,
+    group_ids: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    """建立 Excalidraw 的線元素（points 相對元素左上角）。"""
+    return {
+        "id": el_id,
+        "type": "line",
+        "x": float(x),
+        "y": float(y),
+        "width": float(width),
+        "height": float(height),
+        "angle": 0,
+        "strokeColor": stroke_color,
+        "backgroundColor": "transparent",
+        "fillStyle": "solid",
+        "strokeWidth": stroke_width,
+        "strokeStyle": "solid",
+        "roughness": 0,
+        "opacity": 100,
+        "groupIds": list(group_ids or []),
+        "frameId": None,
+        "roundness": {"type": 2},
+        "seed": stable_seed(el_id),
+        "version": 1,
+        "versionNonce": stable_seed(el_id, "nonce"),
+        "isDeleted": False,
+        "boundElements": [],
+        "updated": 1,
+        "link": None,
+        "locked": False,
+        "scale": [1, 1],
+        "points": [[float(p[0]), float(p[1])] for p in points],
+        "lastCommittedPoint": None,
+        "startBinding": None,
+        "endBinding": None,
+        "startArrowhead": None,
+        "endArrowhead": None,
+    }
+
+
+def _checkbox(
+    el_id: str,
+    x: float,
+    y: float,
+    done: bool,
+    group_id: str,
+) -> List[Dict[str, Any]]:
+    """勾選框：矩形（已勾為綠底）+ 兩條白線構成的 ✓。
+
+    造型取自 marwinburesch/html-input-elements 的 `chekbox` 項目。
+    """
+    size = TODO_CHECKBOX_SIZE
+    box = rectangle(
+        el_id,
+        x,
+        y,
+        size,
+        size,
+        TODO_CHECKED_BG if done else TODO_UNCHECKED_BG,
+        TODO_CHECKED_BG if done else TODO_UNCHECKED_STROKE,
+        roundness=True,
+    )
+    box["strokeWidth"] = 2
+    box["roughness"] = 0
+    box["groupIds"] = [group_id]
+    out = [box]
+    if not done:
+        return out
+    # ✓：短線右下 + 長線右上（bbox 相對座標）
+    out.append(
+        _line(
+            el_id + "_k1",
+            x + size * 0.18,
+            y + size * 0.52,
+            size * 0.22,
+            size * 0.22,
+            [[0, 0], [size * 0.22, size * 0.22]],
+            TODO_CHECK_MARK_STROKE,
+            stroke_width=2,
+            group_ids=[group_id],
+        )
+    )
+    out.append(
+        _line(
+            el_id + "_k2",
+            x + size * 0.36,
+            y + size * 0.70,
+            size * 0.46,
+            size * 0.52,
+            [[0, size * 0.52], [size * 0.46, 0]],
+            TODO_CHECK_MARK_STROKE,
+            stroke_width=2,
+            group_ids=[group_id],
+        )
+    )
+    return out
+
+
+def make_todo_list(
+    list_id: str,
+    items: Sequence[Any],
+    x: float = 0.0,
+    y: float = 0.0,
+    width: float = 280.0,
+    title: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """建立待辦清單。
+
+    items：字串或 `{"text": ..., "done": bool}` 物件（可省略 done）。
+    回傳的元素（id 具穩定結構，AI 與 UI 都能再操作）：
+
+    - `<list_id>`         外框 rectangle（customData 記錄正規化後的項目清單）
+    - `<list_id>_t`        標題文字（若有 title）
+    - `<list_id>_cb<i>`    第 i 列勾選框 rectangle
+    - `<list_id>_cb<i>_k1/_k2` 勾號的兩條線（僅 done=true 時存在）
+    - `<list_id>_tx<i>`    第 i 列文字
+    """
+    rows: List[Dict[str, Any]] = []
+    for raw in items or []:
+        if isinstance(raw, str):
+            rows.append({"text": raw, "done": False})
+        elif isinstance(raw, dict):
+            rows.append(
+                {
+                    "text": str(raw.get("text") or ""),
+                    "done": bool(raw.get("done") or raw.get("checked") or False),
+                }
+            )
+    rows = [r for r in rows if r["text"].strip()]
+
+    group_id = list_id
+    title_h = 0.0
+    if title:
+        title_h = TODO_FONT_SIZE * DEFAULT_LINE_HEIGHT + 10
+
+    content_h = max(len(rows), 1) * TODO_ROW_HEIGHT
+    box_h = TODO_PADDING * 2 + title_h + content_h
+    box_w = max(float(width), 160.0)
+
+    out: List[Dict[str, Any]] = []
+    box = rectangle(
+        list_id,
+        x,
+        y,
+        box_w,
+        box_h,
+        TODO_CONTAINER_BG,
+        TODO_CONTAINER_STROKE,
+        roundness=True,
+    )
+    box["groupIds"] = [group_id]
+    box["customData"] = {
+        "kind": "todo",
+        "title": title or "",
+        "items": [{"text": r["text"], "done": r["done"]} for r in rows],
+    }
+    out.append(box)
+
+    inner_x = float(x) + TODO_PADDING
+    inner_w = box_w - TODO_PADDING * 2 - TODO_CHECKBOX_SIZE - 10
+
+    cur_y = float(y) + TODO_PADDING
+    if title:
+        t = text(
+            list_id + "_t",
+            inner_x,
+            cur_y,
+            inner_w,
+            TODO_FONT_SIZE * DEFAULT_LINE_HEIGHT,
+            title,
+            font_size=TODO_FONT_SIZE,
+            color=TODO_CONTAINER_STROKE,
+            text_align="left",
+            vertical_align="top",
+        )
+        t["fontFamily"] = 2
+        t["groupIds"] = [group_id]
+        out.append(t)
+        cur_y += title_h
+
+    for i, row in enumerate(rows):
+        cb_y = cur_y + (TODO_ROW_HEIGHT - TODO_CHECKBOX_SIZE) / 2
+        out.extend(_checkbox("%s_cb%d" % (list_id, i), inner_x, cb_y, row["done"], group_id))
+        label = text(
+            "%s_tx%d" % (list_id, i),
+            inner_x + TODO_CHECKBOX_SIZE + 10,
+            cur_y,
+            inner_w,
+            TODO_ROW_HEIGHT,
+            row["text"],
+            font_size=TODO_FONT_SIZE,
+            color=TODO_CONTAINER_STROKE,
+            text_align="left",
+            vertical_align="top",
+        )
+        label["fontFamily"] = 2
+        label["groupIds"] = [group_id]
+        out.append(label)
+        cur_y += TODO_ROW_HEIGHT
+
+    return out
+
+
+def _code_width(text_lines: Sequence[str], font_size: int) -> float:
+    """程式碼不換行 → 以最長行像素寬度決定容器寬度。"""
+    longest = 0.0
+    for line in text_lines:
+        w = sum(_char_width(ch, font_size) for ch in line)
+        longest = max(longest, w)
+    return longest
+
+
+def make_code_block(
+    block_id: str,
+    code: str,
+    x: float = 0.0,
+    y: float = 0.0,
+    width: Optional[float] = None,
+    show_line_numbers: bool = True,
+) -> List[Dict[str, Any]]:
+    """建立程式碼區塊。
+
+    造型取自 cengizhanparlak/code-essentials 的 `long code block`
+    （外框 + 左側黑色行號欄），文字改用 Cascadia 等寬字體。
+
+    程式碼**不換行**（換行會破壞縮排語意），容器寬度依最長行自動撐開。
+    """
+    content = code.replace("\r\n", "\n").replace("\r", "\n")
+    lines = content.split("\n")
+    while lines and not lines[-1].strip():
+        lines.pop()
+    if not lines:
+        lines = [""]
+
+    group_id = block_id
+    line_h = CODE_FONT_SIZE * CODE_LINE_HEIGHT
+    body_h = len(lines) * line_h + CODE_PADDING * 2
+    need_w = _code_width(lines, CODE_FONT_SIZE) + CODE_PADDING * 2 + CODE_GUTTER_WIDTH
+    box_w = max(float(width) if width else 0.0, need_w, CODE_MIN_WIDTH)
+
+    out: List[Dict[str, Any]] = []
+    box = rectangle(block_id, x, y, box_w, body_h, CODE_BG, CODE_STROKE, roundness=True)
+    box["groupIds"] = [group_id]
+    box["customData"] = {
+        "kind": "code",
+        "language": "",
+        "line_count": len(lines),
+    }
+    out.append(box)
+
+    inner_x = float(x) + CODE_PADDING
+    inner_y = float(y) + CODE_PADDING
+    inner_w = box_w - CODE_PADDING * 2
+
+    if show_line_numbers:
+        gutter = rectangle(
+            block_id + "_g",
+            float(x),
+            float(y),
+            CODE_GUTTER_WIDTH,
+            body_h,
+            CODE_GUTTER_BG,
+            CODE_GUTTER_BG,
+            roundness=False,
+        )
+        gutter["groupIds"] = [group_id]
+        gutter["customData"] = {"kind": "code-gutter"}
+        out.append(gutter)
+        nums = "\n".join(str(i + 1) for i in range(len(lines)))
+        gtext = text(
+            block_id + "_gn",
+            float(x) + 4,
+            inner_y,
+            CODE_GUTTER_WIDTH - 8,
+            len(lines) * line_h,
+            nums,
+            font_size=CODE_FONT_SIZE - 2,
+            color=CODE_GUTTER_TEXT,
+            text_align="right",
+            vertical_align="top",
+        )
+        gtext["fontFamily"] = CODE_FONT_FAMILY
+        gtext["lineHeight"] = CODE_LINE_HEIGHT
+        gtext["groupIds"] = [group_id]
+        out.append(gtext)
+        inner_x = float(x) + CODE_GUTTER_WIDTH + CODE_PADDING
+        inner_w = box_w - CODE_GUTTER_WIDTH - CODE_PADDING * 2
+
+    body = text(
+        block_id + "_t",
+        inner_x,
+        inner_y,
+        inner_w,
+        len(lines) * line_h,
+        content,
+        font_size=CODE_FONT_SIZE,
+        color=CODE_TEXT_COLOR,
+        text_align="left",
+        vertical_align="top",
+    )
+    body["fontFamily"] = CODE_FONT_FAMILY
+    body["lineHeight"] = CODE_LINE_HEIGHT
+    body["groupIds"] = [group_id]
+    # 以足夠寬度量測 → 不產生自動換行（保持原始縮排）
+    _, _, wrapped = measure_text(content, CODE_FONT_SIZE, max(inner_w, need_w))
+    body["text"] = wrapped
+    out.append(body)
+
+    return out

@@ -1,0 +1,84 @@
+# 設計摘要
+
+> 完整規格（含可行性查證、工作項追蹤、實測紀錄）保留於內部環境，此處為公開版摘要。
+
+## 1. 核心設計原則
+
+| 原則 | 落地方式 |
+|---|---|
+| **檔案是唯一真實來源** | `data/board_state.json`；前端僅為視圖 |
+| **避免 AI 覆蓋人的手繪** | revision 樂觀鎖 + 元素級合併 |
+| **AI 不手寫裸 JSON** | 一律走 `elements.py` 產生完整 schema |
+| **不破壞既有內容** | 增量 upsert，禁止清空（除非使用者明講） |
+| **省 token** | `board_topology.json` 語意拓撲取代讀整份狀態檔 |
+
+## 2. revision 樂觀鎖
+
+狀態檔內含 `revision`（最後一次成功提交的版本號）。每次寫入：
+
+1. 讀目前對外 revision
+2. 比對寫入端提供的 `revision_base`
+3. 不符 → 中止並回報「目前 N」，寫入端重算後重試一次
+4. 相符 → 套用變更、revision +1、重建拓撲、建立快照
+
+「對外 revision」與「檔案 revision」可能相差 1：偵測到**未經流程的改檔**時
+（例如人手動編輯 `board_state.json`），對外 revision 自動 +1，讓樂觀鎖察覺衝突。
+檔案寫入一律在同一個 `flock` 臨界區內完成「讀取 → 比對 → 寫入」，消除 TOCTOU。
+
+## 3. 元素合併
+
+同一 element `id` 視為同一元素，寫入即 upsert。合併時：
+
+- 依 `version` / `updated` 決定誰較新
+- 文字元素做 **CRDT 風格合併**（`textcrdt.py`），避免兩人同時改同一段文字互相覆蓋
+- 容器（sticky／box）的綁定文字會自動重算換行與版面（`fit_bound_text`）
+- 箭頭的 `startBinding` / `endBinding` 需與端點元素一致
+
+## 4. 安全邊界
+
+- 服務**只**綁 loopback / Tailscale（`100.x`、`fd..`）/ RFC1918 區網位址；
+  啟動時拒絕 `0.0.0.0`、`::` 等公開位址
+- 存取需白板權杖（`?token=` 或 `Authorization: Bearer`），權杖值由
+  `scripts/setup_env.py` 產生並寫入 0600 的專屬 env 檔（不印到 stdout）
+- 僅「來自 loopback 且帶 `x-forwarded-*` 轉送標頭」的請求被視為受信任代理；
+  遠端客戶端自帶該標頭**無法**繞過直接路徑的權杖
+- 權杖不整份載入 `~/.env`，避免把全部 API key 灌進對外 HTTP 服務
+
+## 5. 檔案職責
+
+| 檔案 | 職責 |
+|---|---|
+| `data/board_state.json` | 完整 Excalidraw 元素（唯一真實來源） |
+| `data/board_topology.json` | 精簡語意拓撲（sections / nodes / connections） |
+| `data/comments_queue.json` | 使用者評論佇列 |
+| `data/discussions.json` | 討論 thread（AI 建立的評論） |
+| `data/text_history.json` | 文字編輯歷史（供合併） |
+| `data/canvas_output.html` | 成品輸出（白板轉互動網頁） |
+| `data/snapshots/` | 每次寫入的快照（上限 20 份，超出移入 `.trash/`） |
+| `data/task_done.json` | 任務完成標記（queue 釋放依據） |
+
+## 6. AI 協作佇列
+
+使用者在前端框選元素並送出指令後：
+
+1. 前端將指令寫入佇列並觸發 hook
+2. Gateway 依 `hooks.mappings` 喚醒 agent（專屬 sessionKey，避免序列化）
+3. Agent 讀拓撲 → 產生 spec → 執行 `apply_board.py`
+4. Agent 寫入 `data/task_done.json`（task_id 原樣帶回）
+5. 白板服務讀到完成標記 → 放行下一個排隊任務
+
+> 第 4 步是整條流程最容易被漏掉、但影響最大的步驟：
+> 沒有寫完成標記，下一個任務永遠不會被釋放。
+
+## 7. 測試策略
+
+| 測試 | 覆蓋 |
+|---|---|
+| `test_apply_ops.py` | spec op 套用語意 |
+| `test_data_loss_guard.py` | 資料不遺失保證 |
+| `test_empty_scene_guard.py` | 空場景防護 |
+| `test_text_merge_e2e.py` | 文字合併 E2E |
+| `test_native_file_io.py` | `.excalidraw` 匯入／匯出 |
+| `test_portal_integration.py` | 代理信任邊界 |
+| `test_canvas_endpoint.py` | 成品頁端點 |
+| `test_review_fixes.py` / `test_review_round2.py` | 複審發現的回歸測試 |
