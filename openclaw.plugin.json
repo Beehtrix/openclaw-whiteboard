@@ -1,7 +1,7 @@
 {
   "id": "openclaw-whiteboard",
   "name": "OpenClaw Interactive Whiteboard",
-  "description": "Excalidraw 自由白板 + OpenClaw 雙向 AI 協作：使用者畫、框選、下指令，AI 直接改板。",
+  "description": "Free-form Excalidraw whiteboard with two-way AI collaboration for OpenClaw: you draw, select and instruct; the AI edits the board directly. 互動白板外掛。",
   "version": "1.0.0",
   "skills": ["skills/whiteboard-collab"],
   "configSchema": {
@@ -10,19 +10,19 @@
     "properties": {
       "port": {
         "type": "integer",
-        "description": "白板服務埠號（預設 18790）"
+        "description": "Whiteboard service port (default 18790) / 白板服務埠號（預設 18790）"
       },
       "bindHosts": {
         "type": "string",
-        "description": "允許綁定的位址清單（僅 loopback／Tailscale／RFC1918）"
+        "description": "Allowed bind addresses (loopback / Tailscale / RFC1918 only) / 允許綁定的位址清單"
       },
       "gatewayUrl": {
         "type": "string",
-        "description": "OpenClaw Gateway 位址"
+        "description": "OpenClaw Gateway URL / OpenClaw Gateway 位址"
       },
       "hookPath": {
         "type": "string",
-        "description": "hook 路徑（需與 openclaw.json 的 hooks.mappings 一致）"
+        "description": "Hook path (must match hooks.mappings in openclaw.json) / hook 路徑"
       }
     }
   }

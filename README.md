@@ -1,89 +1,91 @@
-# OpenClaw 互動白板（Whiteboard）
+# OpenClaw Interactive Whiteboard
 
-> Excalidraw 自由白板 × OpenClaw 雙向 AI 協作。
-> 使用者在瀏覽器白板上畫、框選、下指令，AI 直接改板。
+> A free-form Excalidraw whiteboard with two-way AI collaboration for OpenClaw.
+> You draw, select and instruct in the browser; the AI edits the board directly.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
+**Languages:** [English](README.md) · [繁體中文](README.zh-TW.md)
+
 ---
 
-## 特色
+## Features
 
-| 能力 | 說明 |
+| Capability | Description |
 |---|---|
-| **雙向協作** | 人手繪 + AI 改板，同一張畫布；AI 每次任務先讀拓撲再增量修改 |
-| **revision 樂觀鎖** | 每次寫入比對 revision，不符即中止 —— 避免 AI 覆蓋人的手繪 |
-| **元素 schema 產生器** | `elements.py` 保證 Excalidraw 欄位完整，AI 不需手寫裸 JSON |
-| **語意拓撲** | `board_topology.json` 為精簡語意摘要（sections / nodes / connections），省 token |
-| **原生檔互通** | 與 `.excalidraw` 原生檔雙向匯入／匯出（匯入只新增不覆蓋） |
-| **白板轉成品** | 一鍵把白板轉成單頁互動式 HTML 成品 |
-| **評論佇列** | 使用者框選下評論，AI 批次處理後回寫 |
-| **便利貼分區** | 依語意自動分群、以分區框收納；支援時間軸／泳道看板排版 |
+| **Two-way collaboration** | Human sketches + AI edits on the same canvas; every AI task reads the topology first, then applies incremental changes |
+| **Revision optimistic lock** | Every write is checked against `revision`; a mismatch aborts the write — the AI can never silently overwrite hand-drawn work |
+| **Element schema generator** | `elements.py` guarantees complete Excalidraw fields, so the AI never hand-writes raw JSON |
+| **Semantic topology** | `board_topology.json` holds a compact semantic summary (sections / nodes / connections) to save tokens |
+| **Native file interop** | Bidirectional import/export with native `.excalidraw` files (import only adds, never overwrites) |
+| **Board → deliverable** | Turn a board into a single-page interactive HTML deliverable in one step |
+| **Comment queue** | You select a region and leave a comment; the AI processes the queue in batch and writes back |
+| **Sticky-note grouping** | Notes are clustered by meaning into section frames; timeline / swimlane layouts supported |
 
-## 畫面
+## Screenshots
 
-### 全景
+### Overview
 
-![白板全景](docs/images/wb_overview.png)
+![Whiteboard overview](docs/images/wb_overview.png)
 
-### 流程圖
+### Flowchart
 
-方塊 + 箭頭串接，AI 可依 spec 一次套用多個節點與連線。
+Boxes and arrows chained together; the AI can apply many nodes and edges in one pass from a spec.
 
-![流程圖](docs/images/wb_flowchart.png)
+![Flowchart](docs/images/wb_flowchart.png)
 
-### 便利貼
+### Sticky notes
 
-多色便利貼自動歸類到分區框，並可搭配待辦清單。
+Multi-colored sticky notes auto-grouped into section frames, optionally paired with a todo list.
 
-![便利貼](docs/images/wb_stickies.png)
+![Sticky notes](docs/images/wb_stickies.png)
 
-## 安裝
+## Installation
 
-### 1. 取得程式碼
+### 1. Clone the repository
 
 ```bash
 git clone https://github.com/chs66chen/openclaw-whiteboard.git
 cd openclaw-whiteboard
 ```
 
-### 2. 建立 Python 環境
+### 2. Create a Python environment
 
 ```bash
 python3 -m venv venv
 ./venv/bin/pip install -r requirements.txt
 ```
 
-### 3. 產生環境變數檔
+### 3. Generate the environment file
 
 ```bash
 ./venv/bin/python scripts/setup_env.py
 ```
 
-此腳本會建立 `~/.config/openclaw/whiteboard.env`（權限 0600），內含：
+This creates `~/.config/openclaw/whiteboard.env` (mode `0600`) containing:
 
-| 變數 | 用途 |
+| Variable | Purpose |
 |---|---|
-| `OPENCLAW_HOOKS_TOKEN` | 喚醒 OpenClaw agent 的 hook 權杖（取自 `~/.env`） |
-| `WHITEBOARD_TOKEN` | 白板存取權杖（自動產生，用於直接存取白板） |
-| `OPENCLAW_GATEWAY_URL` | Gateway 位址，預設 `http://127.0.0.1:18789` |
-| `OPENCLAW_HOOK_PATH` | hook 路徑，預設 `/hooks/whiteboard` |
-| `WHITEBOARD_PORT` | 白板服務埠號，預設 `18790` |
-| `WHITEBOARD_BIND_HOSTS` | 允許綁定的位址（僅 loopback / Tailscale / RFC1918） |
+| `OPENCLAW_HOOKS_TOKEN` | Hook token that wakes the OpenClaw agent (taken from `~/.env`) |
+| `WHITEBOARD_TOKEN` | Whiteboard access token (auto-generated, for direct board access) |
+| `OPENCLAW_GATEWAY_URL` | Gateway URL, default `http://127.0.0.1:18789` |
+| `OPENCLAW_HOOK_PATH` | Hook path, default `/hooks/whiteboard` |
+| `WHITEBOARD_PORT` | Whiteboard service port, default `18790` |
+| `WHITEBOARD_BIND_HOSTS` | Allowed bind addresses (loopback / Tailscale / RFC1918 only) |
 
-### 4. 啟動服務
+### 4. Start the service
 
 ```bash
 set -a; . ~/.config/openclaw/whiteboard.env; set +a
 ./venv/bin/python run.py
 ```
 
-> **安全邊界**：`run.py` 啟動時會拒絕綁定公開位址（`0.0.0.0` / `::`），
-> 僅允許 loopback、Tailscale（`100.x` / `fd..`）與 RFC1918 區網位址。
+> **Security boundary**: `run.py` refuses to bind public addresses (`0.0.0.0` / `::`)
+> at startup. Only loopback, Tailscale (`100.x` / `fd..`) and RFC1918 private ranges are allowed.
 
-### 5. 在 OpenClaw 註冊 hook mapping
+### 5. Register the hook mapping in OpenClaw
 
-於 `openclaw.json` 的 `hooks.mappings` 加入：
+Add to `hooks.mappings` in `openclaw.json`:
 
 ```json
 {
@@ -100,9 +102,9 @@ set -a; . ~/.config/openclaw/whiteboard.env; set +a
 }
 ```
 
-並將 `skills/whiteboard-collab/` 安裝到你的 skills 目錄（或在 plugin manifest 中以 `skills` 欄位宣告）。
+Also install `skills/whiteboard-collab/` into your skills directory (or declare it via the `skills` field in the plugin manifest).
 
-### 6. systemd 使用者單元（選用）
+### 6. systemd user unit (optional)
 
 ```ini
 [Unit]
@@ -120,61 +122,61 @@ Restart=on-failure
 WantedBy=default.target
 ```
 
-## 架構
+## Architecture
 
 ```
-瀏覽器 (frontend/board.html, Excalidraw 0.17.6)
-   │  SSE /api/board/events（mtime 變化推送）
-   │  POST /api/board/sync（帶 baseRevision 樂觀鎖）
+Browser (frontend/board.html, Excalidraw 0.17.6)
+   │  SSE /api/board/events (pushed on mtime change)
+   │  POST /api/board/sync (carries baseRevision optimistic lock)
    ▼
-FastAPI (server.py) ──► data/board_state.json   ← 唯一真實來源
-   │                    data/board_topology.json  ← 語意拓撲
-   │                    data/comments_queue.json  ← 評論佇列
-   │                    data/canvas_output.html   ← 成品輸出
+FastAPI (server.py) ──► data/board_state.json    ← single source of truth
+   │                     data/board_topology.json ← semantic topology
+   │                     data/comments_queue.json ← comment queue
+   │                     data/canvas_output.html  ← deliverable output
    ▼
-POST /hooks/whiteboard ──► OpenClaw Gateway ──► agent（whiteboard-collab skill）
+POST /hooks/whiteboard ──► OpenClaw Gateway ──► agent (whiteboard-collab skill)
    │
-   └──► scripts/apply_board.py ──► spec JSON ──► 套用變更（revision +1）
+   └──► scripts/apply_board.py ──► spec JSON ──► apply changes (revision +1)
 ```
 
-### 目錄結構
+### Repository layout
 
-| 路徑 | 角色 |
+| Path | Role |
 |---|---|
-| `server.py` | FastAPI 後端（狀態同步、revision 鎖、hook 喚醒、SSE） |
-| `run.py` | 啟動器（多位址綁定 + 安全邊界檢查） |
-| `elements.py` | Excalidraw 元素 schema 產生器（欄位完整、綁定維護） |
-| `boardio.py` | 狀態讀寫、revision 樂觀鎖、元素合併、快照 |
-| `blocks.py` | 待辦清單 / 程式碼區塊等元件 |
-| `textcrdt.py` | 文字合併（多人同時編輯） |
-| `excalidraw_io.py` | `.excalidraw` 原生檔匯入／匯出 |
-| `pdfimport.py` / `pdfwriter.py` | PDF 匯入與輸出 |
-| `frontend/board.html` | 單檔白板前端（Excalidraw + 工具列 + 面板） |
-| `scripts/apply_board.py` | **唯一寫入通道**：spec JSON → 套用變更 |
-| `skills/whiteboard-collab/SKILL.md` | AI 協作行為規範 |
-| `docs/DESIGN.md` | 設計摘要（revision 鎖、合併策略、安全邊界、佇列流程） |
+| `server.py` | FastAPI backend (state sync, revision lock, hook wake-up, SSE) |
+| `run.py` | Launcher (multi-address binding + security boundary checks) |
+| `elements.py` | Excalidraw element schema generator (complete fields, binding maintenance) |
+| `boardio.py` | State I/O, revision optimistic lock, element merging, snapshots |
+| `blocks.py` | Todo list / code block style components |
+| `textcrdt.py` | Text merging for concurrent editing |
+| `excalidraw_io.py` | Native `.excalidraw` import / export |
+| `pdfimport.py` / `pdfwriter.py` | PDF import and output |
+| `frontend/board.html` | Single-file whiteboard frontend (Excalidraw + toolbar + panels) |
+| `scripts/apply_board.py` | **The only write channel**: spec JSON → applied changes |
+| `skills/whiteboard-collab/SKILL.md` | AI collaboration behavioural rules |
+| `docs/DESIGN.md` | Design summary (revision lock, merge strategy, security boundary, queue flow) |
 
-## AI 協作流程
+## AI Collaboration Flow
 
-AI 端一律走 `scripts/apply_board.py`，不直接改 `board_state.json`。
+The AI always goes through `scripts/apply_board.py` and never edits `board_state.json` directly.
 
-**步驟 1** — 先讀（省 token）：
+**Step 1** — read first (saves tokens):
 
 ```bash
 venv/bin/python scripts/apply_board.py --query-text
 ```
 
-**步驟 2** — 寫 spec（放在 `data/` 底下）：
+**Step 2** — write a spec (place it under `data/`):
 
 ```json
 {
   "revision_base": 12,
   "operations": [
-    {"op": "section", "id": "sec_pricing", "title": "定價策略",
+    {"op": "section", "id": "sec_pricing", "title": "Pricing Strategy",
      "x": 400, "y": 80, "width": 600, "height": 400},
-    {"op": "sticky", "id": "st_a", "text": "測試節點A",
+    {"op": "sticky", "id": "st_a", "text": "Test node A",
      "x": 430, "y": 150, "width": 180, "height": 120, "color": "#fff3bf"},
-    {"op": "box", "id": "b_1", "text": "方塊文字", "x": 100, "y": 100,
+    {"op": "box", "id": "b_1", "text": "Box label", "x": 100, "y": 100,
      "width": 220, "height": 100},
     {"op": "arrow", "id": "ar_1", "from": "st_a", "to": "b_1",
      "x": 610, "y": 210, "width": 120, "height": 0}
@@ -182,38 +184,38 @@ venv/bin/python scripts/apply_board.py --query-text
 }
 ```
 
-**步驟 3** — 套用（單一指令）：
+**Step 3** — apply (single command):
 
 ```bash
 venv/bin/python scripts/apply_board.py --spec data/pending_spec.json
 ```
 
-支援的 op：`section` / `sticky` / `box` / `arrow` / `todo` / `code` / `update` / `highlight` / `comment` / `delete`。
+Supported ops: `section` / `sticky` / `box` / `arrow` / `todo` / `code` / `update` / `highlight` / `comment` / `delete`.
 
-**步驟 4** — 回報摘要並寫入 `data/task_done.json`（task_id 原樣帶回，否則下一個排隊任務會卡住）。
+**Step 4** — report a summary and write `data/task_done.json` (echo the `task_id` back verbatim, otherwise the next queued task will stall).
 
-### 強制規則
+### Hard rules
 
-1. `data/board_state.json` 是唯一真實來源。
-2. AI 每次任務先讀 `board_topology.json` + `board_state.json`。
-3. **嚴禁清空整張白板**（除非使用者明確說「清空重畫」）。
-4. **禁止手寫裸 Excalidraw JSON**，一律走 `elements.py`。
-5. 所有寫入前先檢查 `revision_base`；不符即中止並回報目前版本號。
+1. `data/board_state.json` is the single source of truth.
+2. Every AI task first reads `board_topology.json` + `board_state.json`.
+3. **Never wipe the whole board** (unless the user explicitly asks to "clear and redraw").
+4. **Never hand-write raw Excalidraw JSON** — always go through `elements.py`.
+5. Check `revision_base` before every write; on mismatch, abort and report the current revision.
 
-## 測試
+## Tests
 
 ```bash
 venv/bin/python -m pytest tests/ -q
 ```
 
-## 授權
+## License
 
-本專案以 **MIT** 授權釋出，與 [Excalidraw](https://github.com/excalidraw/excalidraw) 相同授權。
+This project is released under the **MIT License**, matching [Excalidraw](https://github.com/excalidraw/excalidraw).
 
-前端載入 Excalidraw（MIT）：
+The frontend loads Excalidraw (MIT):
 
 ```html
 <script src="https://unpkg.com/@excalidraw/excalidraw@0.17.6/dist/excalidraw.production.min.js"></script>
 ```
 
-見 [LICENSE](LICENSE)。
+See [LICENSE](LICENSE).

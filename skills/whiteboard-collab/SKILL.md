@@ -1,6 +1,6 @@
 ---
 name: whiteboard-collab
-description: 雙向讀寫 OpenClaw 互動白板（Excalidraw）與成品畫布，支援便利貼自動分類、時間軸看板排版、局部評論批次處理、白板轉互動網頁。當收到 [Whiteboard ...] 系統指令、或使用者要求「在白板上規劃」「整理便利貼」「建立時間軸看板」「處理白板評論」「把白板轉成成品」時使用。
+description: Two-way read/write of the OpenClaw interactive whiteboard (Excalidraw) and its deliverable canvas — sticky-note auto-grouping, timeline/s swimlane layouts, batched region comments, board-to-interactive-page export. Use when a [Whiteboard ...] system instruction arrives, or the user asks to plan on the board, organize sticky notes, build a timeline board, process whiteboard comments, or turn the board into a deliverable. / 雙向讀寫 OpenClaw 互動白板與成品畫布。
 metadata: { "openclaw": { "emoji": "🗂️" } }
 ---
 
