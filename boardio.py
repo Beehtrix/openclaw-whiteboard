@@ -269,7 +269,11 @@ CANONICAL_EXCLUDED = (
 # edit -> the exposed revision +1 -> false conflicts for every client. The
 # upgrade is detected with HASH_VERSION and a migration without a bump is
 # performed once.
-HASH_VERSION = 7
+#
+# 8: the partially indexed boards (only some of the elements carry an index)
+#    are part of the fingerprint, and a malformed binding is skipped instead
+#    of raising.
+HASH_VERSION = 8
 
 
 def _canonical_points(points: Any) -> List[List[float]]:
@@ -316,11 +320,19 @@ def _canonical_element(el: Dict[str, Any]) -> Dict[str, Any]:
         value = el.get(key)
         if value is not None:
             out[key] = value
-    out["groupIds"] = sorted(el.get("groupIds") or [])
+    group_ids = el.get("groupIds")
+    out["groupIds"] = (
+        sorted(str(g) for g in group_ids) if isinstance(group_ids, list) else []
+    )
+    bound = el.get("boundElements")
+    # A binding that is not an object is malformed.  It is skipped instead
+    # of raising, so that a single broken element does not make the whole
+    # board unreadable (the sync boundary rejects it with a 400).
     out["boundElements"] = sorted(
         [
             str(b.get("id")) + ":" + str(b.get("type"))
-            for b in (el.get("boundElements") or [])
+            for b in (bound if isinstance(bound, list) else [])
+            if isinstance(b, dict)
         ]
     )
     for key in ("startBinding", "endBinding"):
@@ -354,6 +366,27 @@ def _index_sort_key(index: Any) -> Tuple[int, str]:
     return (2, "")
 
 
+def _indexed_entries(
+    elements: Sequence[Dict[str, Any]],
+) -> List[Tuple[Tuple[int, str], str, Any]]:
+    """The elements that carry a usable index.
+
+    Every entry is (the sort key of the index, the id of the element, the
+    index itself).  An element without an id, without an index or with an
+    index of an unusable type is not part of the stacking order.
+    """
+    entries: List[Tuple[Tuple[int, str], str, Any]] = []
+    for el in elements:
+        eid = str(el.get("id") or "")
+        index = el.get("index")
+        if not eid or index is None or index == "":
+            continue
+        if isinstance(index, bool) or not isinstance(index, (str, int, float)):
+            continue
+        entries.append((_index_sort_key(index), eid, index))
+    return entries
+
+
 def z_order(elements: Sequence[Dict[str, Any]]) -> List[str]:
     """The ids of the elements in the stacking order (the z-order).
 
@@ -371,25 +404,48 @@ def z_order(elements: Sequence[Dict[str, Any]]) -> List[str]:
     have to carry an index and the indices have to be distinct.  A single
     element has no stacking order at all, and duplicated indices mean that
     the order is ambiguous (a malformed or a legacy state) - in both cases
-    the fingerprint stays independent of the order of the list.
+    the fingerprint stays independent of the order of the list.  A partially
+    indexed board is covered by _partial_z_order().
     """
-    indexed: List[Tuple[Tuple[int, str], str]] = []
-    for el in elements:
-        eid = str(el.get("id") or "")
-        index = el.get("index")
-        if not eid or index is None or index == "":
-            continue
-        if isinstance(index, bool) or not isinstance(index, (str, int, float)):
-            continue
-        indexed.append((_index_sort_key(index), eid))
+    indexed = _indexed_entries(elements)
     if len(indexed) < 2:
         return []
-    keys = [key for key, _eid in indexed]
+    keys = [key for key, _eid, _index in indexed]
     if len(set(keys)) != len(keys):
         # The indices are not unique -> the order is ambiguous.
         return []
     indexed.sort(key=lambda item: item[0])
-    return [eid for _key, eid in indexed]
+    return [eid for _key, eid, _index in indexed]
+
+
+def _partial_z_order(elements: Sequence[Dict[str, Any]]) -> List[Any]:
+    """The fingerprint of a stacking order that cannot be derived completely.
+
+    A board in which only some of the elements carry an index is a mixed
+    state (a legacy board, a board that was written by a script, a board
+    that a client has only partly rewritten).  There the relative order of
+    the elements cannot be derived from the indices alone, so the whole
+    stacking order would be dropped from the fingerprint - and a change of
+    the stacking order would be judged as "nothing changed" and would be
+    lost.
+
+    When exactly one element carries an index and the other elements do
+    not, the token of that element is the only information about the
+    stacking order, so it becomes part of the fingerprint.  The order of
+    the list is **not** part of it: a mere reordering of the list must not
+    bump the revision.
+
+    Every other case is already covered by z_order() (two or more distinct
+    indices) or is ambiguous (duplicated indices), so nothing is added.
+    """
+    entries = _indexed_entries(elements)
+    if len(entries) != 1:
+        return []
+    if len(elements) < 2:
+        # A single element has no stacking order at all.
+        return []
+    _key, eid, index = entries[0]
+    return [eid, str(index)]
 
 
 def elements_hash(elements: Iterable[Dict[str, Any]]) -> str:
@@ -414,6 +470,7 @@ def elements_hash(elements: Iterable[Dict[str, Any]]) -> str:
         {
             "elements": canonical,
             "zorder": z_order(materialized),
+            "zorder_partial": _partial_z_order(materialized),
         },
         sort_keys=True,
         ensure_ascii=False,
@@ -456,6 +513,44 @@ def validate_element_points(elements: Iterable[Any]) -> Optional[Tuple[str, str]
                 return (
                     "元素的 points 含非數值",
                     "The points of an element contain a non numeric value",
+                )
+    return None
+
+
+def validate_element_bindings(elements: Iterable[Any]) -> Optional[Tuple[str, str]]:
+    """Check that the bindings of the elements are objects.
+
+    A malformed binding (a string instead of an object) is rejected at the
+    boundary of the sync (a 400) instead of crashing the read path: a single
+    broken element must not make the whole board unreadable.
+
+    Returns None when every binding is an object, otherwise the bilingual
+    error message.
+    """
+    for el in elements or []:
+        if not isinstance(el, dict):
+            continue
+        bound = el.get("boundElements")
+        if bound is not None:
+            if not isinstance(bound, list):
+                return (
+                    "元素的 boundElements 必須是陣列",
+                    "The boundElements of an element must be a list",
+                )
+            for item in bound:
+                if not isinstance(item, dict):
+                    return (
+                        "元素的 boundElements 項目必須是物件",
+                        "The items of the boundElements of an element must be objects",
+                    )
+        for key in ("startBinding", "endBinding"):
+            binding = el.get(key)
+            if binding is None:
+                continue
+            if not isinstance(binding, dict):
+                return (
+                    "元素的 %s 必須是物件" % key,
+                    "The %s of an element must be an object" % key,
                 )
     return None
 

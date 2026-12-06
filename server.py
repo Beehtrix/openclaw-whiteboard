@@ -1190,6 +1190,13 @@ async def sync_board_state(request: Request, payload: SyncPayload) -> JSONRespon
             {"ok": False, "error": bad_points[0], "error_en": bad_points[1]},
             status_code=400,
         )
+    # The same for a malformed binding (a string instead of an object).
+    bad_bindings = boardio.validate_element_bindings(payload.elements)
+    if bad_bindings is not None:
+        return JSONResponse(
+            {"ok": False, "error": bad_bindings[0], "error_en": bad_bindings[1]},
+            status_code=400,
+        )
     audit = None
     if payload.force:
         # force means a "whole replacement": it permanently overwrites the

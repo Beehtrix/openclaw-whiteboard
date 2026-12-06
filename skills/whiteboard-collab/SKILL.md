@@ -18,6 +18,7 @@ gives instructions in the browser; you read and write the very same whiteboard o
 | Semantic topology file (**read this first**) | `data/board_topology.json` |
 | Board state file (**written back by the script**) | `data/board_state.json` |
 | Comment queue file | `data/comments_queue.json` |
+| Comment status script (locked write) | `scripts/wb_comment_done.py` |
 | Deliverable output file | `data/canvas_output.html` |
 | Change apply script (**the only write channel**) | `scripts/apply_board.py` |
 | Element generator (used internally by the script) | `elements.py` |
@@ -238,8 +239,12 @@ curl -X POST -H "Authorization: Bearer $WHITEBOARD_TOKEN" \
    file).
 3. Merge the modifications of every comment into a **single** spec and apply it once (this avoids
    many revision jumps).
-4. After the apply succeeded, set the `status` of that comment to `done` (the same atomic write can
-   be used to update `comments_queue.json`).
+4. After the apply succeeded, set the `status` of that comment to `done` with
+   `${WHITEBOARD_HOME}/scripts/wb_comment_done.py <comment_id>` (it takes the same cross-process
+   lock as the server, so the update cannot overwrite a comment that the server appends at the
+   same time).
+   **Never edit `comments_queue.json` by hand**: a write without the lock loses the comments
+   that are appended in parallel.
 
 ### Turn into a deliverable task
 1. Read `data/board_topology.json` and plan the chapters from the sections, the sticky note content

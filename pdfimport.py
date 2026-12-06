@@ -144,6 +144,13 @@ def render_pdf_pages(pdf_bytes: bytes, dpi: int = DEFAULT_DPI) -> List[Dict[str,
 
         dpi = max(60, min(int(dpi or DEFAULT_DPI), 200))
         sizes = pdf_page_sizes(pdf_path, pages)
+        if len(sizes) < pages:
+            # The size of every page has to be known before the rendering:
+            # without it the memory of the raster cannot be bounded, so the
+            # PDF is refused instead of being rendered at a blind resolution.
+            err = ValueError("無法讀取 PDF 每一頁的尺寸")
+            err.en = "The page sizes of the PDF could not be read"
+            raise err
         dpi = safe_render_dpi(dpi, sizes)
         if dpi < MIN_RENDER_DPI:
             err = ValueError("PDF 頁面尺寸過大，超過算繪上限")

@@ -53,6 +53,12 @@ CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
 
 
 def _is_public_ip(ip: ipaddress._BaseAddress) -> bool:
+    # An IPv4-mapped IPv6 address (::ffff:a.b.c.d) is an IPv4 address in
+    # disguise.  Judging it as IPv6 would let a CGNAT or private address slip
+    # through, so the embedded IPv4 address is what gets checked.
+    mapped = getattr(ip, "ipv4_mapped", None)
+    if mapped is not None:
+        ip = mapped
     if ip.version == 4 and ip in CGNAT_NET:
         return False
     return not (
