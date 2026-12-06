@@ -208,22 +208,23 @@ def test_a_partially_indexed_board_detects_the_change_of_the_indexed_element():
 def test_a_rewritten_index_token_does_not_look_like_an_out_of_band_edit(tmp_path):
     """The frontend rewrites the token of the index on every save: it must
     not make the board look tampered (a false conflict and a revision bump
-    for the user)."""
+    for the user).
+
+    The stored hash is **not** recomputed here: the token of a lone index
+    must not be part of the fingerprint at all, otherwise the rewrite of the
+    frontend would change the content hash of the board.
+    """
     path = tmp_path / "board_state.json"
     boardio.write_state(
         elements=[_rect("a", index="a0"), _rect("b")],
         path=path,
     )
-    state = boardio.read_state(path)
-    elements = [dict(el) for el in state["elements"]]
-    elements[0]["index"] = "a0V"
     raw = json.loads(path.read_text(encoding="utf-8"))
-    raw["elements"] = elements
-    raw["elements_hash"] = boardio.elements_hash(elements)
+    raw["elements"][0]["index"] = "a0V"
     path.write_text(json.dumps(raw, ensure_ascii=False), encoding="utf-8")
-    after = boardio.read_state(path)
-    assert after["tampered"] is False
-    assert after["revision"] == state["revision"]
+    state = boardio.read_state(path)
+    assert state["tampered"] is False
+    assert state["revision"] == raw["revision"]
 
 
 def test_a_partially_indexed_board_stays_independent_of_the_order_of_the_list():
