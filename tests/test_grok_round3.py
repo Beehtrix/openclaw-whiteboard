@@ -183,14 +183,47 @@ def test_the_comment_script_does_not_lose_a_comment(monkeypatch, tmp_path):
 # ---------------------------------------------------------------------------
 # P2 / issue #5: a board in which only some of the elements carry an index
 # ---------------------------------------------------------------------------
-def test_a_partially_indexed_board_detects_the_change_of_the_stacking_order():
-    """Only one element carries an index: the token of that element is the
-    only information about the stacking order, so it has to be part of the
-    fingerprint."""
+def test_a_partially_indexed_board_ignores_the_rewrite_of_the_index_token():
+    """Only one element carries an index: there is no second one to compare
+    it with, so a rewritten token (a0 -> a0V, the rewrite that the frontend
+    does when it inserts an element) says nothing about the stacking order
+    and must not change the fingerprint."""
     a = _rect("a", index="a0")
     b = _rect("b")
+    rewritten = _rect("a", index="a0V")
     moved = _rect("a", index="a5")
-    assert boardio.elements_hash([a, b]) != boardio.elements_hash([moved, b])
+    assert boardio.elements_hash([a, b]) == boardio.elements_hash([rewritten, b])
+    assert boardio.elements_hash([a, b]) == boardio.elements_hash([moved, b])
+
+
+def test_a_partially_indexed_board_detects_the_change_of_the_indexed_element():
+    """Which element carries the index is part of the fingerprint: the
+    stacking order of a mixed board is not dropped completely."""
+    a = _rect("a", index="a0")
+    b = _rect("b")
+    swapped = _rect("b", index="a0")
+    assert boardio.elements_hash([a, b]) != boardio.elements_hash([swapped, _rect("a")])
+
+
+def test_a_rewritten_index_token_does_not_look_like_an_out_of_band_edit(tmp_path):
+    """The frontend rewrites the token of the index on every save: it must
+    not make the board look tampered (a false conflict and a revision bump
+    for the user)."""
+    path = tmp_path / "board_state.json"
+    boardio.write_state(
+        elements=[_rect("a", index="a0"), _rect("b")],
+        path=path,
+    )
+    state = boardio.read_state(path)
+    elements = [dict(el) for el in state["elements"]]
+    elements[0]["index"] = "a0V"
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    raw["elements"] = elements
+    raw["elements_hash"] = boardio.elements_hash(elements)
+    path.write_text(json.dumps(raw, ensure_ascii=False), encoding="utf-8")
+    after = boardio.read_state(path)
+    assert after["tampered"] is False
+    assert after["revision"] == state["revision"]
 
 
 def test_a_partially_indexed_board_stays_independent_of_the_order_of_the_list():

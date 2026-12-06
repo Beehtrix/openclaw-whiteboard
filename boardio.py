@@ -270,10 +270,12 @@ CANONICAL_EXCLUDED = (
 # upgrade is detected with HASH_VERSION and a migration without a bump is
 # performed once.
 #
-# 8: the partially indexed boards (only some of the elements carry an index)
-#    are part of the fingerprint, and a malformed binding is skipped instead
+# 9: a board in which only some of the elements carry an index keeps the
+#    element that carries the index in the fingerprint (the token of the
+#    index does not, it says nothing about the order when there is no second
+#    index to compare it with), and a malformed binding is skipped instead
 #    of raising.
-HASH_VERSION = 8
+HASH_VERSION = 9
 
 
 def _canonical_points(points: Any) -> List[List[float]]:
@@ -429,11 +431,16 @@ def _partial_z_order(elements: Sequence[Dict[str, Any]]) -> List[Any]:
     the stacking order would be judged as "nothing changed" and would be
     lost.
 
-    When exactly one element carries an index and the other elements do
-    not, the token of that element is the only information about the
-    stacking order, so it becomes part of the fingerprint.  The order of
-    the list is **not** part of it: a mere reordering of the list must not
-    bump the revision.
+    What is recorded is therefore **which** element carries an index, and
+    **not** the token of the index: with a single index there is no second
+    one to compare it with, so a rewritten token (a0 -> a0V, the rewrite
+    that the frontend does when it inserts an element) says nothing about
+    the stacking order.  Putting the token into the fingerprint would make
+    every rewrite of the frontend look like an out-of-band edit (a false
+    conflict and a revision bump for the user).
+
+    The order of the list is **not** part of it either: a mere reordering
+    of the list must not bump the revision.
 
     Every other case is already covered by z_order() (two or more distinct
     indices) or is ambiguous (duplicated indices), so nothing is added.
@@ -444,8 +451,8 @@ def _partial_z_order(elements: Sequence[Dict[str, Any]]) -> List[Any]:
     if len(elements) < 2:
         # A single element has no stacking order at all.
         return []
-    _key, eid, index = entries[0]
-    return [eid, str(index)]
+    _key, eid, _index = entries[0]
+    return [eid]
 
 
 def elements_hash(elements: Iterable[Dict[str, Any]]) -> str:

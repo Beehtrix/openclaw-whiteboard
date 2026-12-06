@@ -1398,12 +1398,17 @@ async def submit_board_comments(request: Request, payload: CommentBatchPayload) 
     if payload.executeNow:
         prompt = (
             f"請依序處理 comments_queue.json 中所有 status=pending 的評論（共 "
-            f"{pending_count} 則），完成後把該筆評論 status 改為 done。"
+            f"{pending_count} 則），完成後用白板專案根目錄下的 "
+            f"`python scripts/wb_comment_done.py <comment_id>` 把該筆評論 status 改為 "
+            f"done（該指令會取得跨行程鎖；勿直接改寫 comments_queue.json）。"
         )
         prompt_en = (
             f"Please process all comments with status=pending in "
             f"comments_queue.json one by one ({pending_count} in total), and "
-            f"set the status of each processed comment to done."
+            f"set the status of each processed comment to done with "
+            f"`python scripts/wb_comment_done.py <comment_id>` from the root of "
+            f"the whiteboard project (it takes the cross-process lock; never "
+            f"edit comments_queue.json by hand)."
         )
         job = enqueue_task("comment", prompt, [], prompt_en)
         hook_result = await pump_queue()
