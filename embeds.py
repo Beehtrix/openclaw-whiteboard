@@ -34,6 +34,18 @@ from urllib.parse import parse_qs, quote, urlparse
 YOUTUBE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
 VIMEO_ID_RE = re.compile(r"^\d+$")
 
+# The exact hosts of YouTube.  A suffix comparison ("host.endswith") would
+# also accept "notyoutube.com" and would embed a foreign page as a video.
+YOUTUBE_HOSTS = (
+    "youtube.com",
+    "www.youtube.com",
+    "m.youtube.com",
+    "music.youtube.com",
+    "youtu.be",
+    "youtube-nocookie.com",
+    "www.youtube-nocookie.com",
+)
+
 # The display ratio of every provider (the same values as the ones Excalidraw
 # uses when it creates an embeddable)
 ASPECT: Dict[str, Dict[str, int]] = {
@@ -53,8 +65,20 @@ def _normalize(url: str) -> str:
     return raw.split()[0]
 
 
+def _youtube_canonical(video_id: str, short: bool = False) -> str:
+    """The canonical url of a YouTube video."""
+    if short:
+        return "https://www.youtube.com/shorts/%s" % video_id
+    return "https://www.youtube.com/watch?v=%s" % video_id
+
+
 def detect_youtube(url: str) -> Optional[Dict[str, Any]]:
-    """Recognise a YouTube URL. Returns {"id", "short"} or None."""
+    """Recognise a YouTube URL. Returns {"id", "short", "canonical"} or None.
+
+    The host has to be one of the known YouTube hosts: a suffix comparison
+    would also accept "notyoutube.com" or "evilyoutube.com" and would embed
+    a foreign page as a video.
+    """
     raw = _normalize(url)
     if not raw:
         return None
@@ -65,21 +89,38 @@ def detect_youtube(url: str) -> Optional[Dict[str, Any]]:
     host = (parsed.hostname or "").lower()
     path = parsed.path or ""
 
+    if host not in YOUTUBE_HOSTS:
+        return None
+
     if host == "youtu.be":
         candidate = path.lstrip("/").split("/")[0]
-        return {"id": candidate, "short": False} if YOUTUBE_ID_RE.match(candidate) else None
+        if YOUTUBE_ID_RE.match(candidate):
+            return {
+                "id": candidate,
+                "short": False,
+                "canonical": _youtube_canonical(candidate),
+            }
+        return None
 
-    if host.endswith("youtube.com") or host.endswith("youtube-nocookie.com"):
-        parts = [p for p in path.split("/") if p]
-        if parts and parts[0] in ("embed", "shorts", "v") and len(parts) > 1:
-            candidate = parts[1]
-            if YOUTUBE_ID_RE.match(candidate):
-                return {"id": candidate, "short": parts[0] == "shorts"}
-        if path == "/watch":
-            values = parse_qs(parsed.query or "").get("v") or []
-            candidate = values[0] if values else ""
-            if YOUTUBE_ID_RE.match(candidate):
-                return {"id": candidate, "short": False}
+    parts = [p for p in path.split("/") if p]
+    if parts and parts[0] in ("embed", "shorts", "v") and len(parts) > 1:
+        candidate = parts[1]
+        if YOUTUBE_ID_RE.match(candidate):
+            short = parts[0] == "shorts"
+            return {
+                "id": candidate,
+                "short": short,
+                "canonical": _youtube_canonical(candidate, short),
+            }
+    if path == "/watch":
+        values = parse_qs(parsed.query or "").get("v") or []
+        candidate = values[0] if values else ""
+        if YOUTUBE_ID_RE.match(candidate):
+            return {
+                "id": candidate,
+                "short": False,
+                "canonical": _youtube_canonical(candidate),
+            }
     return None
 
 
@@ -132,6 +173,10 @@ def detect_embed(url: str) -> Optional[Dict[str, Any]]:
             "width": size["w"],
             "height": size["h"],
             "label": "YouTube",
+            # The canonical url of the video: the link of the element has to
+            # be the canonical one, so that every form of the url (youtu.be,
+            # /embed/, /shorts/) points to the same video.
+            "source_url": yt["canonical"],
         }
 
     figma_raw = detect_figma(url)
@@ -203,7 +248,7 @@ def make_embed_element(
         "updated": now or 1,
         # Excalidraw converts the link into the embed URL by itself -> the
         # "original URL" has to be stored here
-        "link": _normalize(url),
+        "link": info.get("source_url") or _normalize(url),
         "locked": False,
         "scale": [1, 1],
         "validated": None,

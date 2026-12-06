@@ -70,18 +70,22 @@ def _edits(base: str, other: str) -> List[Dict[str, Any]]:
 
 
 def _overlaps(a: Dict[str, Any], b: Dict[str, Any]) -> bool:
-    """Whether the base intervals of two edits overlap (an insertion point
-    counts as an overlap)."""
+    """Whether the base intervals of two edits overlap.
+
+    An insertion point (start == end) overlaps a replaced interval when it
+    lies **strictly inside** it: start <= pos < end.  The end boundary of the
+    replaced interval does not count, because an insertion there comes
+    *after* the replaced text and does not touch it - otherwise the
+    insertion would be reported as a conflict and would be dropped.
+    """
     a_s, a_e, b_s, b_e = a["start"], a["end"], b["start"], b["end"]
-    if a_s < b_e and b_s < a_e:
-        return True
     if a_s == a_e and b_s == b_e:
         return a_s == b_s
     if a_s == a_e:
-        return b_s <= a_s <= b_e
+        return b_s <= a_s < b_e
     if b_s == b_e:
-        return a_s <= b_s <= a_e
-    return False
+        return a_s <= b_s < a_e
+    return a_s < b_e and b_s < a_e
 
 
 def _clusters(

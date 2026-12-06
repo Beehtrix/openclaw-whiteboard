@@ -21,7 +21,8 @@ import ipaddress
 import re
 import socket
 from typing import Any, Dict, List, Optional, Tuple
-from urllib.parse import urljoin, urlsplit
+from typing import NamedTuple
+from urllib.parse import urljoin, urlsplit, urlunsplit
 
 import httpx
 
@@ -45,7 +46,21 @@ class UnsafeUrl(ValueError):
         self.en = en or zh
 
 
+# The carrier grade NAT shared address space (RFC 6598).  The ipaddress
+# module does not mark 100.64.0.0/10 as private, so the range has to be
+# rejected explicitly: a Tailscale node and a home router live there.
+CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
+
+
 def _is_public_ip(ip: ipaddress._BaseAddress) -> bool:
+    # An IPv4-mapped IPv6 address (::ffff:a.b.c.d) is an IPv4 address in
+    # disguise.  Judging it as IPv6 would let a CGNAT or private address slip
+    # through, so the embedded IPv4 address is what gets checked.
+    mapped = getattr(ip, "ipv4_mapped", None)
+    if mapped is not None:
+        ip = mapped
+    if ip.version == 4 and ip in CGNAT_NET:
+        return False
     return not (
         ip.is_private
         or ip.is_loopback
@@ -56,9 +71,32 @@ def _is_public_ip(ip: ipaddress._BaseAddress) -> bool:
     )
 
 
-def validate_public_url(url: str) -> str:
-    """Validate that the URL can safely be fetched; return the normalized URL
-    when it passes."""
+class ResolvedUrl(NamedTuple):
+    """A URL that passed the SSRF validation, together with the address that
+    was actually verified.
+
+    ``ip`` is the address the request has to connect to.  Connecting to the
+    verified address instead of resolving the name again closes the DNS
+    rebinding window between the check and the connection.
+    """
+
+    url: str
+    host: str
+    port: int
+    ip: str
+
+
+def _is_ip_literal(host: str) -> bool:
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return True
+
+
+def resolve_public_url(url: str) -> ResolvedUrl:
+    """Validate that the URL can safely be fetched and resolve it to a single
+    verified address."""
     raw = (url or "").strip()
     if not raw:
         raise UnsafeUrl("網址不可為空", "The URL must not be empty")
@@ -74,27 +112,70 @@ def validate_public_url(url: str) -> str:
     if not host:
         raise UnsafeUrl("網址缺少主機名", "The URL has no host name")
     try:
-        infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80))
-    except socket.gaierror as exc:
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    except ValueError as exc:
+        raise UnsafeUrl(
+            f"無效的連接埠：{host}",
+            f"The port is invalid: {host}",
+        ) from exc
+    if _is_ip_literal(host):
+        addresses = [ipaddress.ip_address(host)]
+    else:
+        try:
+            infos = socket.getaddrinfo(host, port, proto=socket.IPPROTO_TCP)
+        except socket.gaierror as exc:
+            raise UnsafeUrl(
+                f"DNS 解析失敗：{host}",
+                f"The DNS resolution failed: {host}",
+            ) from exc
+        addresses = []
+        for info in infos:
+            addr = info[4][0]
+            try:
+                addresses.append(ipaddress.ip_address(addr))
+            except ValueError as exc:
+                raise UnsafeUrl(
+                    f"無法解析的位址：{addr}",
+                    f"The address could not be parsed: {addr}",
+                ) from exc
+    if not addresses:
         raise UnsafeUrl(
             f"DNS 解析失敗：{host}",
             f"The DNS resolution failed: {host}",
-        ) from exc
-    for info in infos:
-        addr = info[4][0]
-        try:
-            ip = ipaddress.ip_address(addr)
-        except ValueError:
-            raise UnsafeUrl(
-                f"無法解析的位址：{addr}",
-                f"The address could not be parsed: {addr}",
-            )
+        )
+    for ip in addresses:
         if not _is_public_ip(ip):
             raise UnsafeUrl(
-                f"拒絕存取內部／保留位址：{addr}",
-                f"Refusing to access an internal or reserved address: {addr}",
+                f"拒絕存取內部／保留位址：{ip}",
+                f"Refusing to access an internal or reserved address: {ip}",
             )
-    return raw
+    return ResolvedUrl(url=raw, host=host, port=port, ip=str(addresses[0]))
+
+
+def validate_public_url(url: str) -> str:
+    """Validate that the URL can safely be fetched; return the normalized URL
+    when it passes."""
+    return resolve_public_url(url).url
+
+
+def _pinned_url(target: ResolvedUrl) -> str:
+    """The URL that points at the verified address instead of the name."""
+    parsed = urlsplit(target.url)
+    literal = f"[{target.ip}]" if ":" in target.ip else target.ip
+    default_port = 443 if parsed.scheme == "https" else 80
+    netloc = literal if target.port == default_port else f"{literal}:{target.port}"
+    return urlunsplit(
+        (parsed.scheme, netloc, parsed.path or "/", parsed.query, parsed.fragment)
+    )
+
+
+def _host_header(target: ResolvedUrl) -> str:
+    """The Host header of the original name (the certificate and the virtual
+    host both expect the name, not the address)."""
+    parsed = urlsplit(target.url)
+    literal = f"[{target.host}]" if ":" in target.host else target.host
+    default_port = 443 if parsed.scheme == "https" else 80
+    return literal if target.port == default_port else f"{literal}:{target.port}"
 
 
 _TITLE_RE = re.compile(r"<title[^>]*>(.*?)</title>", re.I | re.S)
@@ -168,15 +249,28 @@ def extract_metadata(html: str) -> Dict[str, str]:
 
 async def _fetch_follow(
     client: httpx.AsyncClient,
-    url: str,
+    url: Any,
     max_bytes: int,
 ) -> Tuple[bytes, str, str]:
     """Fetch with a manual handling of the redirects; every hop is validated
     against the SSRF rules again."""
     current = url
     for _hop in range(MAX_REDIRECTS + 1):
-        safe = validate_public_url(current)
-        async with client.stream("GET", safe, headers={"User-Agent": USER_AGENT}) as resp:
+        target = current if isinstance(current, ResolvedUrl) else resolve_public_url(current)
+        # The connection goes to the verified address, so a name that is
+        # re-resolved to an internal address in between (DNS rebinding)
+        # cannot be reached.  The Host header and the SNI keep the original
+        # name, so the certificate verification still works.
+        headers = {"User-Agent": USER_AGENT, "Host": _host_header(target)}
+        extensions: Dict[str, Any] = {}
+        if not _is_ip_literal(target.host):
+            extensions["sni_hostname"] = target.host
+        async with client.stream(
+            "GET",
+            _pinned_url(target),
+            headers=headers,
+            extensions=extensions,
+        ) as resp:
             if resp.status_code in (301, 302, 303, 307, 308):
                 location = resp.headers.get("location")
                 if not location:
@@ -184,7 +278,7 @@ async def _fetch_follow(
                         "重新導向缺少 Location",
                         "The redirect has no Location header",
                     )
-                current = urljoin(safe, location)
+                current = urljoin(target.url, location)
                 continue
             resp.raise_for_status()
             content_type = resp.headers.get("content-type", "")
@@ -199,7 +293,7 @@ async def _fetch_follow(
                         "The content of the response is over the size limit"
                     )
                     raise err
-            return b"".join(chunks), content_type, str(resp.url)
+            return b"".join(chunks), content_type, target.url
     raise UnsafeUrl(
         "重新導向次數過多",
         "There were too many redirects",
@@ -212,7 +306,7 @@ async def fetch_link_card(url: str) -> Dict[str, Any]:
     Returns: {url, final_url, title, description, site_name, image_data_url,
     image_mime}
     """
-    safe = validate_public_url(url)
+    safe = resolve_public_url(url)
     limits = httpx.Limits(max_connections=4, max_keepalive_connections=2)
     timeout = httpx.Timeout(FETCH_TIMEOUT_SEC, connect=5.0)
     async with httpx.AsyncClient(limits=limits, timeout=timeout, follow_redirects=False) as client:
@@ -268,7 +362,7 @@ async def fetch_link_card(url: str) -> Dict[str, Any]:
         # the display layer localises it.
         meta["title"] = meta.get("title") or f"YouTube 影片 {youtube_id}"
     return {
-        "url": safe,
+        "url": safe.url,
         "final_url": final_url,
         "title": meta.get("title") or parsed.netloc,
         "description": meta.get("description", ""),

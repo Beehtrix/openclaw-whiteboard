@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import re
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -46,8 +47,25 @@ def _write_raw(data: Dict[str, Any]) -> None:
     boardio.write_json_atomic(DISCUSSIONS_FILE, data)
 
 
+_id_seq = 0
+
+
 def _new_id(prefix: str) -> str:
-    return f"{prefix}_{int(_now() * 1000)}_{int(time.time() * 1000) % 997}"
+    """A unique id for a thread or a reply.
+
+    The millisecond timestamp alone is not unique: two threads (or two
+    replies) that are created inside the same millisecond would get the same
+    id, and the second one would overwrite the first one.  The counter and
+    the random suffix make the id unique.
+    """
+    global _id_seq
+    _id_seq += 1
+    return "%s_%d_%d_%s" % (
+        prefix,
+        int(_now() * 1000),
+        _id_seq,
+        uuid.uuid4().hex[:8],
+    )
 
 
 def parse_mentions(text: str) -> List[str]:

@@ -15,6 +15,7 @@ repaired.
 from __future__ import annotations
 
 import hashlib
+import json
 import random
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
@@ -56,10 +57,37 @@ def make_id(prefix: str, *parts: Any) -> str:
     return prefix + "_" + hashlib.sha1(raw.encode("utf-8")).hexdigest()[:12]
 
 
-def el_id_default(el_type: str) -> str:
-    """The default id for an element without an id (derived from the type,
-    stable and reproducible)."""
-    return make_id(el_type)
+def el_id_default(el_type: str, el: Optional[Dict[str, Any]] = None) -> str:
+    """The default id for an element without an id.
+
+    The id has to be **unique per element**: an id that only depends on the
+    type collapses every element of that type into one id (the elements
+    overwrite each other and the content is lost).
+
+    The fingerprint of the content is used instead of the type, so the id
+    stays stable across the reads: a random id would change the content
+    fingerprint of the board on every read and would look like an out-of-band
+    edit (a false conflict for every client).
+    """
+    if el is None:
+        return make_id(el_type, "default")
+    return make_id(el_type, _content_fingerprint(el))
+
+
+def _content_fingerprint(el: Dict[str, Any]) -> str:
+    """A stable fingerprint of the content of an element (without the id).
+
+    The volatile fields (the identity, the version and the timestamps) are
+    left out, so that the fingerprint of an element does not change when it
+    is edited.
+    """
+    payload = {
+        key: el.get(key)
+        for key in sorted(el.keys())
+        if key not in ("id", "seed", "versionNonce", "version", "updated", "index")
+    }
+    raw = json.dumps(payload, sort_keys=True, ensure_ascii=False, default=str)
+    return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:12]
 
 
 def _base(
@@ -525,16 +553,23 @@ def _repair_bindings(elements: Sequence[Dict[str, Any]]) -> None:
             # previous text disappear forever.
             bindings = list(box.get("boundElements") or [])
             if not any(
-                b.get("id") == el_id and b.get("type") == "text" for b in bindings
+                isinstance(b, dict)
+                and b.get("id") == el_id
+                and b.get("type") == "text"
+                for b in bindings
             ):
                 bindings.append({"id": el_id, "type": "text"})
             box["boundElements"] = bindings
         for key in ("startBinding", "endBinding"):
             binding = el.get(key)
-            if binding and binding.get("elementId") in by_id:
+            if not isinstance(binding, dict):
+                continue
+            if binding.get("elementId") in by_id:
                 target = by_id[binding["elementId"]]
                 bindings = list(target.get("boundElements") or [])
-                if not any(b.get("id") == el_id for b in bindings):
+                if not any(
+                    isinstance(b, dict) and b.get("id") == el_id for b in bindings
+                ):
                     bindings.append({"id": el_id, "type": "arrow"})
                 target["boundElements"] = bindings
 
@@ -545,7 +580,7 @@ def normalize_element(el: Dict[str, Any]) -> Dict[str, Any]:
         return el
     out = dict(el)
     el_type = out.get("type") or "rectangle"
-    el_id = out.get("id") or make_id(el_id_default(el_type))
+    el_id = out.get("id") or el_id_default(el_type, out)
     defaults = _base(
         el_id,
         el_type,
@@ -577,6 +612,18 @@ def normalize_element(el: Dict[str, Any]) -> Dict[str, Any]:
     out["isDeleted"] = bool(out.get("isDeleted", False))
     if not isinstance(out.get("boundElements"), list):
         out["boundElements"] = []
+    else:
+        # A binding that is not an object is malformed: it is dropped here so
+        # that it cannot break the read path (the sync boundary rejects it
+        # with a 400 instead of letting it through).
+        out["boundElements"] = [
+            b for b in out["boundElements"] if isinstance(b, dict)
+        ]
+    for key in ("startBinding", "endBinding"):
+        if out.get(key) is not None and not isinstance(out.get(key), dict):
+            # A binding that is not an object is malformed: it is dropped here
+            # so that it cannot break the read path.
+            out[key] = None
     if not isinstance(out.get("groupIds"), list):
         out["groupIds"] = []
     if out.get("type") == "text":
@@ -601,10 +648,63 @@ def normalize_element(el: Dict[str, Any]) -> Dict[str, Any]:
 
 def normalize_elements(elements: Iterable[Any]) -> List[Dict[str, Any]]:
     """Normalize a batch of elements and repair the binding relations."""
-    cleaned: List[Dict[str, Any]] = []
-    for el in elements or []:
-        if isinstance(el, dict):
-            cleaned.append(normalize_element(el))
+    items = [el for el in (elements or []) if isinstance(el, dict)]
+    norms = [normalize_element(el) for el in items]
+    # The ids that the batch brings with it.  An element that carries an id
+    # of its own keeps it, and a generated id must never take one of them
+    # (otherwise the element that carries it would be renamed and the id
+    # would end up with a chain of suffixes like "~2~2").
+    given_ids = {
+        str(el.get("id")) for el in items if el.get("id") not in (None, "")
+    }
+    used_ids: set = set()
+
+    def _unique_suffix(eid: str) -> str:
+        """A suffixed id that is not taken by any element of the batch."""
+        bump = 2
+        while (
+            "%s~%d" % (eid, bump) in used_ids
+            or "%s~%d" % (eid, bump) in given_ids
+        ):
+            bump += 1
+        return "%s~%d" % (eid, bump)
+
+    # The elements that carry an id of their own are handled first: their ids
+    # are reserved before the ids are generated, so that a generated id can
+    # never collide with them.
+    for raw, norm in zip(items, norms):
+        if raw.get("id") in (None, ""):
+            continue
+        eid = str(norm.get("id") or "")
+        if not eid:
+            continue
+        if eid in used_ids:
+            # Two elements carry the same id: the second one gets a unique
+            # suffix so that neither of them is lost.
+            eid = _unique_suffix(eid)
+            norm["id"] = eid
+            norm["seed"] = stable_seed(eid)
+            norm["versionNonce"] = stable_seed(eid, "nonce")
+        used_ids.add(eid)
+
+    # The elements without an id get an id that is generated from their
+    # content.  Two elements without an id that carry the same content would
+    # collapse into one id, so the second one gets a unique suffix - and the
+    # suffix never takes an id that the batch brings with it.
+    for raw, norm in zip(items, norms):
+        if raw.get("id") not in (None, ""):
+            continue
+        eid = str(norm.get("id") or "")
+        if not eid:
+            continue
+        if eid in used_ids or eid in given_ids:
+            eid = _unique_suffix(eid)
+            norm["id"] = eid
+            norm["seed"] = stable_seed(eid)
+            norm["versionNonce"] = stable_seed(eid, "nonce")
+        used_ids.add(eid)
+
+    cleaned: List[Dict[str, Any]] = norms
     _repair_bindings(cleaned)
     # The second pass of the bound texts: the height and the position of the
     # text are recomputed according to the size of the container.
