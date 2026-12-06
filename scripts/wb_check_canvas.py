@@ -3,6 +3,17 @@
 
 Checks the structure, the required markers and the data consistency of the
 generated deliverable.
+
+Usage: wb_check_canvas.py [topology.json] [canvas_output.html] [board_state.json]
+
+The board state is optional for the structural checks, but the source-aware
+check of the chapter headings needs it: only the board state tells whether a
+heading is the default title of a template (which the English build has to
+translate) or a title the user wrote (which stays verbatim).  Without an
+explicit third argument the board state next to the topology file is used
+(board_state.json); when no board state is available the Chinese chapter
+headings are not reported at all (a title the user wrote must never block a
+legitimate deliverable).
 """
 import json
 import re
@@ -14,12 +25,44 @@ from pathlib import Path
 # of the template elements, so the expected names depend on the language of
 # the build.  The mapping is shared with the builder (single source of truth).
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from wb_build_canvas import (  # noqa: E402
     STRINGS,
     build_chains,
     is_template_element,
     localize_template_text,
+    scan_template_section_title,
+    section_title,
 )
+import templates  # noqa: E402
+
+_TEMPLATE_SECTION_TITLES = None
+
+
+def template_section_default_titles():
+    """The default titles that the template library gives to its sections.
+
+    They are read from the template library itself (the free text elements of
+    the templates), so there is a single source of truth: a heading that the
+    user wrote is never one of them and must not be reported as a leak.
+    """
+    global _TEMPLATE_SECTION_TITLES
+    if _TEMPLATE_SECTION_TITLES is not None:
+        return _TEMPLATE_SECTION_TITLES
+    titles = set()
+    for template_id in templates.TEMPLATE_IDS:
+        for el in templates.build_template(template_id, 0, 0):
+            if not isinstance(el, dict) or el.get("type") != "text":
+                continue
+            if el.get("containerId"):
+                continue
+            if not is_template_element(el.get("id") or ""):
+                continue
+            text = (el.get("text") or "").strip()
+            if text:
+                titles.add(text)
+    _TEMPLATE_SECTION_TITLES = frozenset(titles)
+    return _TEMPLATE_SECTION_TITLES
 
 DATA = Path(Path(__file__).resolve().parent.parent) / "data"
 HTML = DATA / "canvas_output.html"
@@ -127,6 +170,49 @@ html_path = Path(sys.argv[2]) if len(sys.argv) > 2 else HTML
 html_text = html_path.read_text(encoding="utf-8")
 topo_path = Path(sys.argv[1]) if len(sys.argv) > 1 else (DATA / "board_topology.json")
 topo = json.loads(topo_path.read_text(encoding="utf-8"))
+
+# The board state tells the checker where a chapter heading comes from: the
+# default title of a template (which the English build has to translate) or a
+# title the user wrote (which stays verbatim).  An explicit third argument is
+# mandatory (a broken state file is an error, never a silent downgrade); the
+# state next to the topology file is used when the argument is omitted.
+state_arg = len(sys.argv) > 3
+state_path = (Path(sys.argv[3]) if state_arg
+              else topo_path.parent / "board_state.json")
+state_elements = []
+if state_path.exists():
+    try:
+        state_doc = json.loads(state_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        print("board_state_error: %s (%s)" % (state_path, exc))
+        sys.exit(1)
+    if not isinstance(state_doc, dict):
+        print("board_state_error: %s is not a JSON object" % state_path)
+        sys.exit(1)
+    state_elements = [el for el in (state_doc.get("elements") or [])
+                      if isinstance(el, dict)]
+    print("board_state:", state_path)
+    # The board state and the topology have to describe the same board: the
+    # checker decides with the state whether a heading is a template default
+    # or a title the user wrote.  A state that does not contain the template
+    # sections of the topology (empty, stale or unrelated) would make every
+    # heading look like a title the user wrote, so the Chinese template
+    # headings would not be reported any more.  Such a state is an error, not
+    # a silent downgrade.
+    state_ids = {el.get("id") for el in state_elements if el.get("id")}
+    for sec in (topo.get("sections") or []):
+        sec_id = sec.get("id") or ""
+        if not sec_id or not is_template_element(sec_id):
+            continue
+        if sec_id not in state_ids:
+            print("board_state_error: the section %s of the topology is not in "
+                  "the board state (%s)" % (sec_id, state_path))
+            sys.exit(1)
+else:
+    if state_arg:
+        print("board_state_error: %s does not exist" % state_path)
+        sys.exit(1)
+    print("board_state: unavailable (the Chinese chapter headings are not checked)")
 c = Checker()
 c.feed(html_text)
 c.close()
@@ -245,7 +331,20 @@ for section in _sections:
         continue
     if lang_key == "en" and is_template_element(key) \
             and CJK_PATTERN.search(title):
-        chinese_template_titles.append((key, title))
+        # The builder decides what the heading has to be (section_title), so
+        # the checker and the builder never drift apart.  A heading is a leak
+        # when the builder would have written it in English, or when it still
+        # shows the untouched default title of a template (the translation
+        # table of the builder could be missing that title).
+        expected = section_title(section, state_elements, strings, lang_key)
+        template_title = scan_template_section_title(section, state_elements)
+        leaked = (
+            not CJK_PATTERN.search(expected)
+            or (template_title in template_section_default_titles()
+                and title.strip() == template_title.strip())
+        )
+        if leaked:
+            chinese_template_titles.append((key, title))
 print("missing_chapters:", missing_chapters)
 print("empty_chapter_titles:", empty_chapters)
 print("chinese_template_chapter_titles:", chinese_template_titles)
