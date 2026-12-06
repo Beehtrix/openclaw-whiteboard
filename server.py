@@ -19,6 +19,7 @@ import shutil
 import subprocess
 import sys
 import time
+import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
@@ -28,7 +29,7 @@ import httpx
 from fastapi import Body, FastAPI, Request, Response
 from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
-from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -485,7 +486,15 @@ def enqueue_task(
 
 
 async def pump_queue() -> Dict[str, Any]:
-    """If no task is in flight, hand the head of the queue to the agent."""
+    """If no task is in flight, hand the head of the queue to the agent.
+
+    The "check -> pop -> reserve" section contains no await, so it is atomic
+    with respect to the other coroutines of the event loop.  The reservation
+    (INFLIGHT) is therefore made **before** the hook is triggered: otherwise
+    two concurrent calls could both pass the check and dispatch two agent
+    tasks at the same time (the OpenClaw serializes the requests of one
+    sessionKey, so the second one would hit the admission timeout).
+    """
     global INFLIGHT
     if INFLIGHT is not None:
         return {"dispatched": False, "reason": "busy", "inflight": INFLIGHT["task_id"]}
@@ -493,6 +502,15 @@ async def pump_queue() -> Dict[str, Any]:
         return {"dispatched": False, "reason": "empty"}
 
     task = QUEUE.pop(0)
+    # The reservation: from here on the queue is "busy" for every other
+    # caller.  It is released again when the hook fails.
+    INFLIGHT = {
+        **task,
+        "run_id": None,
+        "started_at": time.time(),
+        "deadline": time.time() + TASK_TIMEOUT_SEC,
+        "reserved": True,
+    }
     update_positions()
     message = compose_message(
         task["kind"],
@@ -504,14 +522,15 @@ async def pump_queue() -> Dict[str, Any]:
     result = await trigger_agent(message)
     if result.get("ok"):
         detail = result.get("detail") or {}
-        INFLIGHT = {
-            **task,
-            "run_id": detail.get("runId"),
-            "started_at": time.time(),
-            "deadline": time.time() + TASK_TIMEOUT_SEC,
-        }
+        INFLIGHT["run_id"] = detail.get("runId")
+        INFLIGHT["started_at"] = time.time()
+        INFLIGHT["deadline"] = time.time() + TASK_TIMEOUT_SEC
+        INFLIGHT["reserved"] = False
         update_job(task["job"], status="running", run_id=detail.get("runId"), queue_position=0)
     else:
+        # The hook failed -> the reservation is released, the queue is open
+        # again.
+        INFLIGHT = None
         reason = str(result.get("error") or result.get("detail"))
         reason_en = result.get("error_en")
         if "admission timeout" in reason or "did not start" in reason:
@@ -995,6 +1014,23 @@ button{width:100%;padding:.6rem;background:#1971c2;color:#fff;border:0;border-ra
 </form></body></html>"""
 
 
+def _set_token_cookie(resp: Response) -> None:
+    """Set the session cookie of the whiteboard.
+
+    The cookie is http only, so that the JavaScript of the page cannot read
+    it, and "strict", so that it is not sent along with a cross site
+    request.
+    """
+    resp.set_cookie(
+        "wb_token",
+        BOARD_TOKEN,
+        httponly=True,
+        samesite="strict",
+        max_age=60 * 60 * 24 * 30,
+        path="/",
+    )
+
+
 @app.get("/board", response_class=HTMLResponse)
 async def serve_board(request: Request, token: Optional[str] = None) -> Response:
     if not BOARD_TOKEN:
@@ -1004,7 +1040,9 @@ async def serve_board(request: Request, token: Optional[str] = None) -> Response
             status_code=503,
         )
     from_cookie = request.cookies.get("wb_token")
-    authorized = safe_eq(token, BOARD_TOKEN) or safe_eq(from_cookie, BOARD_TOKEN)
+    token_ok = bool(token) and safe_eq(token, BOARD_TOKEN)
+    cookie_ok = safe_eq(from_cookie, BOARD_TOKEN)
+    authorized = token_ok or cookie_ok
     if not authorized and request_via_trusted_proxy(request):
         # Forwarded by the OpenClaw Portal (the Gateway side already verified
         # the bearer token).
@@ -1018,16 +1056,22 @@ async def serve_board(request: Request, token: Optional[str] = None) -> Response
             "frontend/board.html 不存在",
             "frontend/board.html does not exist",
         )
+    if token_ok:
+        # The token must not stay in the address bar: it would leak through
+        # the referrer of the following requests, the history of the browser
+        # and the screenshots.  It is moved into a cookie and the browser is
+        # redirected to the clean url.
+        resp = RedirectResponse("/board", status_code=302)
+        resp.headers["Referrer-Policy"] = "no-referrer"
+        resp.headers["Cache-Control"] = "no-store"
+        _set_token_cookie(resp)
+        return resp
     resp = HTMLResponse(board_file.read_text(encoding="utf-8"))
-    if token:
-        resp.set_cookie(
-            "wb_token",
-            BOARD_TOKEN,
-            httponly=True,
-            samesite="strict",
-            max_age=60 * 60 * 24 * 30,
-            path="/",
-        )
+    resp.headers["Referrer-Policy"] = "no-referrer"
+    resp.headers["Cache-Control"] = "no-store"
+    if cookie_ok:
+        # The session is refreshed on every visit.
+        _set_token_cookie(resp)
     return resp
 
 
@@ -1039,7 +1083,8 @@ async def serve_canvas(request: Request, token: Optional[str] = None) -> Respons
             "WHITEBOARD_TOKEN 未設定，服務尚未完成初始化",
             "WHITEBOARD_TOKEN is not set, the service is not initialized yet",
         )
-    if not safe_eq(token, BOARD_TOKEN):
+    token_ok = bool(token) and safe_eq(token, BOARD_TOKEN)
+    if not token_ok:
         # Without a valid query token, fall back to the header / cookie
         # authentication (no degradation of the existing behaviour).
         require_auth(request)
@@ -1049,16 +1094,19 @@ async def serve_canvas(request: Request, token: Optional[str] = None) -> Respons
             "尚無成品畫布",
             "There is no finished canvas yet",
         )
+    if token_ok:
+        # The token is moved into a cookie, the browser is redirected to the
+        # clean url (the token must not stay in the address bar).
+        resp = RedirectResponse("/canvas", status_code=302)
+        resp.headers["Referrer-Policy"] = "no-referrer"
+        resp.headers["Cache-Control"] = "no-store"
+        _set_token_cookie(resp)
+        return resp
     resp = HTMLResponse(CANVAS_OUTPUT_FILE.read_text(encoding="utf-8"))
-    if token:
-        resp.set_cookie(
-            "wb_token",
-            BOARD_TOKEN,
-            httponly=True,
-            samesite="strict",
-            max_age=60 * 60 * 24 * 30,
-            path="/",
-        )
+    resp.headers["Referrer-Policy"] = "no-referrer"
+    resp.headers["Cache-Control"] = "no-store"
+    if safe_eq(request.cookies.get("wb_token"), BOARD_TOKEN):
+        _set_token_cookie(resp)
     return resp
 
 
@@ -1133,6 +1181,14 @@ async def sync_board_state(request: Request, payload: SyncPayload) -> JSONRespon
              "error": "元素數量超過上限（%d）" % MAX_ELEMENTS,
              "error_en": "The element count is over the limit (%d)" % MAX_ELEMENTS},
             status_code=413,
+        )
+    # A malformed point is rejected here (a 400) instead of crashing the read
+    # path: a single broken point must not make the whole board unreadable.
+    bad_points = boardio.validate_element_points(payload.elements)
+    if bad_points is not None:
+        return JSONResponse(
+            {"ok": False, "error": bad_points[0], "error_en": bad_points[1]},
+            status_code=400,
         )
     audit = None
     if payload.force:
@@ -1284,6 +1340,16 @@ async def ask_openclaw(request: Request, payload: AskPayload) -> JSONResponse:
 
 
 
+def _new_comment_id() -> str:
+    """A unique id for a queued comment.
+
+    The millisecond timestamp alone is not unique: two comments of the same
+    request (or two concurrent requests) would get the same id and the second
+    one would overwrite the first one.
+    """
+    return "cmt_%d_%s" % (int(time.time() * 1000), uuid.uuid4().hex[:12])
+
+
 @app.post("/api/board/comment")
 async def submit_board_comments(request: Request, payload: CommentBatchPayload) -> JSONResponse:
     require_auth(request)
@@ -1293,20 +1359,32 @@ async def submit_board_comments(request: Request, payload: CommentBatchPayload) 
             "沒有可處理的評論",
             "There are no comments to process",
         )
-    queue_data = await run_in_threadpool(read_json, COMMENTS_QUEUE_FILE, {"queue": []})
-    queue = queue_data.get("queue") or []
-    for item in payload.comments:
-        queue.append(
-            {
-                "comment_id": f"cmt_{int(time.time() * 1000)}",
-                "target_ids": item.targetIds,
-                "prompt": item.prompt,
-                "status": "pending",
-                "created_at": now_iso(),
-            }
-        )
-    queue_data["queue"] = queue
-    await run_in_threadpool(write_json_atomic, COMMENTS_QUEUE_FILE, queue_data)
+
+    def _append_comments() -> List[Dict[str, Any]]:
+        """Append the comments to the queue file inside the cross-process lock.
+
+        The read-modify-write has to happen inside the lock: otherwise two
+        concurrent submissions read the same file, write it back and the
+        comments of one of them are lost.
+        """
+        with boardio.file_lock(COMMENTS_QUEUE_FILE):
+            queue_data = read_json(COMMENTS_QUEUE_FILE, {"queue": []})
+            queue = queue_data.get("queue") or []
+            for item in payload.comments:
+                queue.append(
+                    {
+                        "comment_id": _new_comment_id(),
+                        "target_ids": item.targetIds,
+                        "prompt": item.prompt,
+                        "status": "pending",
+                        "created_at": now_iso(),
+                    }
+                )
+            queue_data["queue"] = queue
+            write_json_atomic(COMMENTS_QUEUE_FILE, queue_data)
+            return queue
+
+    queue = await run_in_threadpool(_append_comments)
 
     pending_count = sum(1 for c in queue if c.get("status") == "pending")
     hook_result = None

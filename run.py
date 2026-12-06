@@ -12,12 +12,14 @@ network.
 """
 from __future__ import annotations
 
+import errno
+import ipaddress
 import os
 import socket
 import sys
 import time
 from pathlib import Path
-from typing import List
+from typing import List, Optional
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -29,10 +31,14 @@ PORT = int(os.getenv("WHITEBOARD_PORT", "18790"))
 LOOPBACK_HOSTS = {"127.0.0.1", "::1", "localhost"}
 FORBIDDEN_HOSTS = {"0.0.0.0", "::", "*", ""}
 
-# The prefixes of the private addresses that are allowed to be bound (they are
-# all private networks, they are not exposed to the public internet):
+# The private networks that are allowed to be bound (they are all private
+# networks, they are not exposed to the public internet):
 #   - 100.64.0.0/10 and fd00::/8 -> the Tailscale CGNAT and the ULA
 #   - 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 -> the RFC1918 local networks
+#
+# The ranges are matched numerically: a string prefix would accept
+# 100.128.0.1 (a public address outside the CGNAT range) and would reject
+# the IPv6 form of the Tailscale address.
 #
 # By default only the loopback is bound; the deployer has to set
 # WHITEBOARD_BIND_HOSTS in whiteboard.env, for example
@@ -40,8 +46,22 @@ FORBIDDEN_HOSTS = {"0.0.0.0", "::", "*", ""}
 # allowed).
 # The public addresses like 0.0.0.0 / :: are still rejected - binding them
 # would expose the whiteboard to every interface.
-ALLOWED_PRIVATE_PREFIXES = ("100.", "fd", "10.", "192.168.")
-ALLOWED_PRIVATE_172 = tuple("172.%d." % i for i in range(16, 32))
+ALLOWED_PRIVATE_NETWORKS = (
+    ipaddress.ip_network("127.0.0.0/8"),
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("100.64.0.0/10"),
+    ipaddress.ip_network("fd00::/8"),
+)
+# The errors that can never be fixed by waiting for the address to appear:
+# the address family is not supported by this host, so retrying would only
+# delay the startup.
+PERMANENT_BIND_ERRORS = {
+    errno.EAFNOSUPPORT,
+    errno.EPROTONOSUPPORT,
+    errno.EINVAL,
+}
 HOSTS = [
     h.strip()
     for h in os.getenv("WHITEBOARD_BIND_HOSTS", "127.0.0.1").split(",")
@@ -50,11 +70,33 @@ HOSTS = [
 RETRY_SECONDS = int(os.getenv("WHITEBOARD_BIND_RETRY_SEC", "120"))
 
 
+def _parse_host(host: str) -> Optional[ipaddress._BaseAddress]:
+    """Parse a bind host into an address; None when it is not a literal."""
+    text = (host or "").strip()
+    if text.startswith("[") and text.endswith("]"):
+        text = text[1:-1]
+    try:
+        return ipaddress.ip_address(text)
+    except ValueError:
+        return None
+
+
 def _is_allowed_private(host: str) -> bool:
     """Whether it is a private address that is allowed to be bound."""
-    if host.startswith(ALLOWED_PRIVATE_PREFIXES):
+    ip = _parse_host(host)
+    if ip is None:
+        return False
+    if ip.is_unspecified:
+        # 0.0.0.0 / :: -> binding them would expose the board to every
+        # interface (the security boundary).
+        return False
+    if ip.is_loopback:
+        # 127.0.0.0/8 and ::1 -> the board stays on the local machine.
         return True
-    return host.startswith(ALLOWED_PRIVATE_172)
+    for network in ALLOWED_PRIVATE_NETWORKS:
+        if ip.version == network.version and ip in network:
+            return True
+    return False
 
 
 def validate_hosts(hosts: List[str]) -> List[str]:
@@ -86,11 +128,17 @@ def validate_hosts(hosts: List[str]) -> List[str]:
 
 
 def make_socket(host: str, port: int) -> socket.socket:
-    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    sock.bind((host, port))
-    sock.listen(2048)
-    sock.set_inheritable(True)
+    ip = _parse_host(host)
+    family = socket.AF_INET6 if (ip is not None and ip.version == 6) else socket.AF_INET
+    sock = socket.socket(family, socket.SOCK_STREAM)
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.bind((host, port))
+        sock.listen(2048)
+        sock.set_inheritable(True)
+    except OSError:
+        sock.close()
+        raise
     return sock
 
 
@@ -105,6 +153,16 @@ def collect_sockets() -> list:
                 sockets.append(make_socket(host, PORT))
                 print(f"[whiteboard] bound {host}:{PORT}", flush=True)
             except OSError as exc:
+                if exc.errno in PERMANENT_BIND_ERRORS:
+                    # Waiting cannot help: the address family is not
+                    # available on this host, so the host is skipped instead
+                    # of blocking the startup until the deadline.
+                    print(
+                        f"[whiteboard] skip {host}:{PORT}（位址家族不支援）：{exc} / "
+                        f"the address family of {host}:{PORT} is not supported: {exc}",
+                        flush=True,
+                    )
+                    continue
                 still.append(host)
                 print(
                     f"[whiteboard] bind {host}:{PORT} 失敗：{exc} / "

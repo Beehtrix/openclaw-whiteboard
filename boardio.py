@@ -222,6 +222,12 @@ CANONICAL_FIELDS = (
     "startArrowhead",
     "endArrowhead",
     "elbowed",
+    # fileId / crop: the picture of an image element.  They are semantic:
+    # replacing a picture changes the fileId, and the crop changes what is
+    # visible.  Without them the fingerprint stayed the same and the change
+    # was never written to the file.
+    "fileId",
+    "crop",
 )
 
 # ⚠️ The whole set of the element fields must be rescanned when the Excalidraw
@@ -263,7 +269,45 @@ CANONICAL_EXCLUDED = (
 # edit -> the exposed revision +1 -> false conflicts for every client. The
 # upgrade is detected with HASH_VERSION and a migration without a bump is
 # performed once.
-HASH_VERSION = 6
+HASH_VERSION = 7
+
+
+def _canonical_points(points: Any) -> List[List[float]]:
+    """The normalized points of a free draw / arrow element.
+
+    A point that does not carry two numbers is skipped instead of raising:
+    a single malformed point must not make the whole board unreadable (the
+    malformed point is rejected at the boundary of the sync instead).
+    """
+    out: List[List[float]] = []
+    if not isinstance(points, list):
+        return out
+    for point in points:
+        if not isinstance(point, (list, tuple)) or len(point) < 2:
+            continue
+        try:
+            x = float(point[0])
+            y = float(point[1])
+        except (TypeError, ValueError):
+            continue
+        out.append([round(x, 4), round(y, 4)])
+    return out
+
+
+def _canonical_crop(crop: Any) -> Optional[Dict[str, float]]:
+    """The normalized crop of an image element (the visible part of the
+    picture)."""
+    if not isinstance(crop, dict):
+        return None
+    out: Dict[str, float] = {}
+    for key in ("x", "y", "width", "height"):
+        if key not in crop:
+            continue
+        try:
+            out[key] = round(float(crop[key]), 4)
+        except (TypeError, ValueError):
+            continue
+    return out or None
 
 
 def _canonical_element(el: Dict[str, Any]) -> Dict[str, Any]:
@@ -289,14 +333,63 @@ def _canonical_element(el: Dict[str, Any]) -> Dict[str, Any]:
             ]
         else:
             out[key] = None
+    if el.get("crop") is not None:
+        out["crop"] = _canonical_crop(el.get("crop"))
     points = el.get("points")
     if isinstance(points, list):
-        out["points"] = [
-            [round(float(p[0]), 4), round(float(p[1]), 4)]
-            for p in points
-            if isinstance(p, (list, tuple)) and len(p) >= 2
-        ]
+        out["points"] = _canonical_points(points)
     return out
+
+
+def _index_sort_key(index: Any) -> Tuple[int, str]:
+    """The sort key of the index of an element.
+
+    The fractional index of Excalidraw is a string that is ordered
+    lexicographically; the older numeric index is supported as well.
+    """
+    if isinstance(index, str) and index:
+        return (0, index)
+    if isinstance(index, (int, float)) and not isinstance(index, bool):
+        return (1, "%030.10f" % float(index))
+    return (2, "")
+
+
+def z_order(elements: Sequence[Dict[str, Any]]) -> List[str]:
+    """The ids of the elements in the stacking order (the z-order).
+
+    The z-order is semantic: a picture that is replaced or an element that
+    is sent to the back changes what the user sees, so it has to be part of
+    the fingerprint.  Otherwise the change is judged as "nothing changed",
+    the file is not rewritten and the modification disappears completely.
+
+    The order is derived from the index of the elements and it is represented
+    by the **sequence of the ids**, not by the tokens of the index: Excalidraw
+    rewrites the tokens when an element is inserted, but the relative order
+    does not change, so such a rewrite must not bump the revision.
+
+    The order is only recorded when it can be trusted: at least two elements
+    have to carry an index and the indices have to be distinct.  A single
+    element has no stacking order at all, and duplicated indices mean that
+    the order is ambiguous (a malformed or a legacy state) - in both cases
+    the fingerprint stays independent of the order of the list.
+    """
+    indexed: List[Tuple[Tuple[int, str], str]] = []
+    for el in elements:
+        eid = str(el.get("id") or "")
+        index = el.get("index")
+        if not eid or index is None or index == "":
+            continue
+        if isinstance(index, bool) or not isinstance(index, (str, int, float)):
+            continue
+        indexed.append((_index_sort_key(index), eid))
+    if len(indexed) < 2:
+        return []
+    keys = [key for key, _eid in indexed]
+    if len(set(keys)) != len(keys):
+        # The indices are not unique -> the order is ambiguous.
+        return []
+    indexed.sort(key=lambda item: item[0])
+    return [eid for _key, eid in indexed]
 
 
 def elements_hash(elements: Iterable[Dict[str, Any]]) -> str:
@@ -308,18 +401,63 @@ def elements_hash(elements: Iterable[Dict[str, Any]]) -> str:
     the order, an identical content would be judged as "changed" and would
     bump the revision for no reason, rewrite the file and publish an extra
     SSE event.
+    The stacking order is added as a separate list, so a change of the
+    z-order is detected without making the fingerprint sensitive to a mere
+    reordering of the list.
     """
+    materialized = list(elements)
     canonical = sorted(
-        (_canonical_element(el) for el in elements),
+        (_canonical_element(el) for el in materialized),
         key=lambda d: str(d.get("id") or ""),
     )
     payload = json.dumps(
-        canonical,
+        {
+            "elements": canonical,
+            "zorder": z_order(materialized),
+        },
         sort_keys=True,
         ensure_ascii=False,
         default=str,
     )
     return hashlib.sha1(payload.encode("utf-8")).hexdigest()
+
+
+def validate_element_points(elements: Iterable[Any]) -> Optional[Tuple[str, str]]:
+    """Check that the points of the free draw / arrow elements are numbers.
+
+    A malformed point is rejected at the boundary of the sync (a 400) instead
+    of crashing the read path: a single broken point must not make the whole
+    board unreadable.
+
+    Returns None when every point is a pair of numbers, otherwise the
+    bilingual error message.
+    """
+    for el in elements or []:
+        if not isinstance(el, dict):
+            continue
+        points = el.get("points")
+        if points is None:
+            continue
+        if not isinstance(points, list):
+            return (
+                "元素的 points 必須是陣列",
+                "The points of an element must be a list",
+            )
+        for point in points:
+            if not isinstance(point, (list, tuple)) or len(point) < 2:
+                return (
+                    "元素的 points 必須是座標對",
+                    "The points of an element must be coordinate pairs",
+                )
+            try:
+                float(point[0])
+                float(point[1])
+            except (TypeError, ValueError):
+                return (
+                    "元素的 points 含非數值",
+                    "The points of an element contain a non numeric value",
+                )
+    return None
 
 
 def _elem_version(el: Dict[str, Any]) -> int:
@@ -444,8 +582,11 @@ def find_text_base(
       with v <= v_server.
 
     Therefore the upper bound of the version of the common ancestor is
-    min(v_server, v_client - 1); the largest entry of the history whose
-    "version <= the bound" is taken as the content of the ancestor.
+    min(v_server, v_client) - 1: the ancestor has to be **strictly** older
+    than both sides.  An entry whose version equals v_server is the current
+    text of the server, so it is not an ancestor but one of the two sides -
+    using it would merge the client into the current text of the server and
+    would lose the change of the client.
 
     Returning None means that no common ancestor was found -> the caller
     should fall back to the element level LWW.
@@ -453,7 +594,7 @@ def find_text_base(
     entries = history.get(eid) if isinstance(history, dict) else None
     if not isinstance(entries, list):
         return None
-    limit = min(int(v_server), int(v_client) - 1)
+    limit = min(int(v_server), int(v_client)) - 1
     if limit < 0:
         return None
     best_v = -1

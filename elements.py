@@ -15,6 +15,7 @@ repaired.
 from __future__ import annotations
 
 import hashlib
+import json
 import random
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
@@ -56,10 +57,37 @@ def make_id(prefix: str, *parts: Any) -> str:
     return prefix + "_" + hashlib.sha1(raw.encode("utf-8")).hexdigest()[:12]
 
 
-def el_id_default(el_type: str) -> str:
-    """The default id for an element without an id (derived from the type,
-    stable and reproducible)."""
-    return make_id(el_type)
+def el_id_default(el_type: str, el: Optional[Dict[str, Any]] = None) -> str:
+    """The default id for an element without an id.
+
+    The id has to be **unique per element**: an id that only depends on the
+    type collapses every element of that type into one id (the elements
+    overwrite each other and the content is lost).
+
+    The fingerprint of the content is used instead of the type, so the id
+    stays stable across the reads: a random id would change the content
+    fingerprint of the board on every read and would look like an out-of-band
+    edit (a false conflict for every client).
+    """
+    if el is None:
+        return make_id(el_type, "default")
+    return make_id(el_type, _content_fingerprint(el))
+
+
+def _content_fingerprint(el: Dict[str, Any]) -> str:
+    """A stable fingerprint of the content of an element (without the id).
+
+    The volatile fields (the identity, the version and the timestamps) are
+    left out, so that the fingerprint of an element does not change when it
+    is edited.
+    """
+    payload = {
+        key: el.get(key)
+        for key in sorted(el.keys())
+        if key not in ("id", "seed", "versionNonce", "version", "updated", "index")
+    }
+    raw = json.dumps(payload, sort_keys=True, ensure_ascii=False, default=str)
+    return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:12]
 
 
 def _base(
@@ -545,7 +573,7 @@ def normalize_element(el: Dict[str, Any]) -> Dict[str, Any]:
         return el
     out = dict(el)
     el_type = out.get("type") or "rectangle"
-    el_id = out.get("id") or make_id(el_id_default(el_type))
+    el_id = out.get("id") or el_id_default(el_type, out)
     defaults = _base(
         el_id,
         el_type,
@@ -602,9 +630,26 @@ def normalize_element(el: Dict[str, Any]) -> Dict[str, Any]:
 def normalize_elements(elements: Iterable[Any]) -> List[Dict[str, Any]]:
     """Normalize a batch of elements and repair the binding relations."""
     cleaned: List[Dict[str, Any]] = []
+    used_ids: set = set()
     for el in elements or []:
-        if isinstance(el, dict):
-            cleaned.append(normalize_element(el))
+        if not isinstance(el, dict):
+            continue
+        norm = normalize_element(el)
+        eid = str(norm.get("id") or "")
+        if eid and eid in used_ids:
+            # Two elements without an id that carry the same content would
+            # collapse into one id; the second one gets a unique suffix so
+            # that neither of them is lost.
+            bump = 2
+            while "%s~%d" % (eid, bump) in used_ids:
+                bump += 1
+            eid = "%s~%d" % (eid, bump)
+            norm["id"] = eid
+            norm["seed"] = stable_seed(eid)
+            norm["versionNonce"] = stable_seed(eid, "nonce")
+        if eid:
+            used_ids.add(eid)
+        cleaned.append(norm)
     _repair_bindings(cleaned)
     # The second pass of the bound texts: the height and the position of the
     # text are recomputed according to the size of the container.
