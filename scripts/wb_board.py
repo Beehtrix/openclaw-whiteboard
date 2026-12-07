@@ -44,15 +44,17 @@ def write_json_atomic(path: Path, data: Any) -> None:
         fh.write("\n")
         fh.flush()
         os.fsync(fh.fileno())
+    os.chmod(tmp, 0o600)
     os.replace(tmp, path)
 
 
 def rebuild_topology(state: Dict[str, Any], selected_ids: List[str]) -> Dict[str, Any]:
     """Rebuild the semantic topology file.
 
-    The element field layout matches ``server.rebuild_topology`` (without the
-    free-text section title claim pass).
+    Delegates to ``server.rebuild_topology`` so section titles stay in sync.
     """
+    import server
+    return server.rebuild_topology(state, selected_ids)
     from elements import STICKY_COLORS, container_text_map
 
     elements = [el for el in state.get("elements", []) if not el.get("isDeleted")]

@@ -116,7 +116,7 @@ def sketch_to_shape_element(
         box["type"] = "ellipse"
         box["roundness"] = None
     elif shape == "diamond":
-        box["type"] = "rectangle"
+        box["type"] = "diamond"
         box["roundness"] = None
     box["strokeStyle"] = "solid"
 

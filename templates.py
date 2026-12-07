@@ -234,6 +234,7 @@ def _flowchart(ox: float, oy: float) -> List[Dict[str, Any]]:
         nid = _uid("tpl_fc_nodet")
         if shape == "diamond":
             box = rectangle(bid, ox, oy + i * 170, 240, 110, color, "#1e1e1e")
+            box["type"] = "diamond"
             box["roundness"] = None
             label_el = text(nid, ox + 20, oy + i * 170 + 30, 200, 50, label, font_size=18)
             bind_text(box, label_el)

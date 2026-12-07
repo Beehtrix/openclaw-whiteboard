@@ -368,12 +368,18 @@ def rebuild_topology(state: Dict[str, Any], selected_ids: List[str]) -> Dict[str
     return topology
 
 
+_snapshot_seq = 0
+
+
 def take_snapshot() -> Optional[Path]:
     """Create a board snapshot; returns None on failure (never a bogus path)."""
-    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-    dest = SNAPSHOTS_DIR / f"board_{ts}.json"
+    global _snapshot_seq
     try:
-        shutil.copy2(BOARD_STATE_FILE, dest)
+        with boardio.file_lock(BOARD_STATE_FILE):
+            _snapshot_seq += 1
+            ts = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+            dest = SNAPSHOTS_DIR / ("board_%s_%s.json" % (ts, _snapshot_seq))
+            shutil.copy2(BOARD_STATE_FILE, dest)
     except OSError:
         # A failed snapshot must not be swallowed and still return dest: that
         # would point the audit record at a file that does not exist, making
@@ -407,6 +413,13 @@ def prune_snapshots(keep: int = MAX_SNAPSHOTS) -> None:
 # --------------------------------------------------------------------------
 def save_jobs() -> None:
     try:
+        finished = [
+            job for job in JOBS.values()
+            if job.get("status") not in ("queued", "running", "dispatched")
+        ]
+        finished.sort(key=lambda job: str(job.get("updated_at") or ""))
+        while len(JOBS) > 50 and finished:
+            JOBS.pop(finished.pop(0).get("id"), None)
         write_json_atomic(JOB_STATE_FILE, {"jobs": list(JOBS.values())[-30:]})
     except OSError:
         pass
@@ -437,6 +450,7 @@ def new_job(kind: str, prompt: str, prompt_en: str = "") -> Dict[str, Any]:
         # Keep the full prompt, so queued tasks can be restored after a restart
         "prompt": prompt,
         "prompt_en": prompt_en,
+        "selected_ids": [],
         "created_at": now_iso(),
         "updated_at": now_iso(),
         "run_id": None,
@@ -470,6 +484,7 @@ def enqueue_task(
     """Put a task into the whiteboard side queue (only one agent may edit the
     board at a time)."""
     job = new_job(kind, prompt, prompt_en)
+    job["selected_ids"] = list(selected_ids or [])
     job["status"] = "queued"
     QUEUE.append(
         {
@@ -575,7 +590,7 @@ async def watch_tasks() -> None:
                     await pump_queue()
                 continue
 
-            done = read_json(TASK_DONE_FILE, {})
+            done = await run_in_threadpool(read_json, TASK_DONE_FILE, {})
             if done.get("task_id") == INFLIGHT["task_id"]:
                 update_job(
                     INFLIGHT["job"],
@@ -648,16 +663,16 @@ def _peer_is_trusted_proxy(request: Request) -> bool:
 
 
 def request_via_trusted_proxy(request: Request) -> bool:
-    """Whether the request was forwarded by the local trusted reverse proxy
-    (the OpenClaw Portal).
+    """Whether the request was forwarded by the local trusted reverse proxy.
 
-    Both conditions must hold:
-    1. The TCP peer is loopback (the proxy runs locally; a remote client can
-       never connect as loopback)
-    2. The request carries x-forwarded-host and x-forwarded-proto (the
-       OpenClaw Portal forwarding headers)
+    Passwordless access stays off unless ``WHITEBOARD_PROXY_SECRET`` is set.
+    A loopback peer must also present that secret plus the forwarding headers.
     """
-    if not _peer_is_trusted_proxy(request):
+    secret = os.getenv("WHITEBOARD_PROXY_SECRET", "")
+    if not secret or not _peer_is_trusted_proxy(request):
+        return False
+    supplied = request.headers.get("x-whiteboard-proxy-secret") or ""
+    if not hmac.compare_digest(supplied, secret):
         return False
     return bool(request.headers.get("x-forwarded-host")) and bool(
         request.headers.get("x-forwarded-proto")
@@ -899,7 +914,7 @@ async def lifespan(app: FastAPI):
                     "job": job,
                     "kind": job.get("kind", "ask"),
                     "prompt": job.get("prompt", ""),
-                    "selected_ids": [],
+                    "selected_ids": list(job.get("selected_ids") or []),
                     "created_at": time.time(),
                 }
             )
@@ -1105,8 +1120,10 @@ async def serve_canvas(request: Request, token: Optional[str] = None) -> Respons
     resp = HTMLResponse(CANVAS_OUTPUT_FILE.read_text(encoding="utf-8"))
     resp.headers["Referrer-Policy"] = "no-referrer"
     resp.headers["Cache-Control"] = "no-store"
-    if safe_eq(request.cookies.get("wb_token"), BOARD_TOKEN):
-        _set_token_cookie(resp)
+    resp.headers["Content-Security-Policy"] = (
+        "sandbox allow-scripts; default-src 'none'; "
+        "style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:"
+    )
     return resp
 
 
@@ -1294,6 +1311,15 @@ async def sync_board_state(request: Request, payload: SyncPayload) -> JSONRespon
         added_f, updated_f, file_errors = await run_in_threadpool(
             filestore.merge_files, payload.files, path=files_path()
         )
+        await run_in_threadpool(
+            filestore.prune_unreferenced,
+            [
+                el.get("fileId")
+                for el in (state.get("elements") or [])
+                if isinstance(el, dict) and el.get("fileId")
+            ],
+            path=files_path(),
+        )
         file_stats = {
             "files_added": added_f,
             "files_updated": updated_f,
@@ -1473,7 +1499,18 @@ async def sse_events(request: Request) -> StreamingResponse:
     # leak the timing of the board activity, and every connection is a
     # background polling task.
     require_auth(request)
-    client_ip = request.client.host if request.client else "unknown"
+    if request_via_trusted_proxy(request):
+        forwarded = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
+        client_ip = "proxy:" + (forwarded or "unknown")
+    else:
+        client_ip = request.client.host if request.client else "unknown"
+    if sum(_SSE_CONNECTIONS.values()) >= SSE_MAX_CONNECTIONS_PER_IP * 8:
+        raise _bilingual_detail(
+            429,
+            "事件連線數已達上限，請稍後再試",
+            "The number of event connections has reached the limit, "
+            "please try again later",
+        )
     active = _SSE_CONNECTIONS.get(client_ip, 0)
     if active >= SSE_MAX_CONNECTIONS_PER_IP:
         raise _bilingual_detail(
@@ -1715,10 +1752,12 @@ class ReplyPayload(BaseModel):
 
 class ReactionPayload(BaseModel):
     emoji: str
+    client_id: str = "anonymous"
 
 
 class VotePayload(BaseModel):
     option: str
+    client_id: str = "anonymous"
 
 
 class PresencePayload(BaseModel):
@@ -1886,7 +1925,9 @@ async def insert_markdown(request: Request, payload: MarkdownPayload) -> JSONRes
 # --------------------------------------------------------------------------
 # Module 6: the version history (snapshot timeline + restore)
 # --------------------------------------------------------------------------
-SNAPSHOT_NAME_RE = __import__("re").compile(r"^board_\d{8}_\d{6}\.json$")
+SNAPSHOT_NAME_RE = __import__("re").compile(
+    r"^board_\d{8}_\d{6}(?:_\d+(?:_\d+)?)?\.json$"
+)
 
 
 def _snapshot_entries() -> List[Dict[str, Any]]:
@@ -2095,6 +2136,11 @@ async def import_excalidraw(
         added, updated, file_errors = await run_in_threadpool(
             filestore.merge_files, import_files, path=files_path()
         )
+        await run_in_threadpool(
+            filestore.prune_unreferenced,
+            excalidraw_io.referenced_file_ids(existing + elements),
+            path=files_path(),
+        )
 
         def _merge(existing_list: List[Dict[str, Any]], _current: Dict[str, Any]):
             # The existing elements are always kept, the imported content is
@@ -2186,8 +2232,9 @@ async def export_markdown(request: Request) -> Response:
 # Module 4: the canvas discussions (pinned comments, @mentions, resolve,
 # reactions, votes, countdown)
 # --------------------------------------------------------------------------
-def _publish_discussions() -> None:
-    EVENT_BUS.publish("discussions_updated", {"count": len(discussions.list_threads())})
+async def _publish_discussions() -> None:
+    count = await run_in_threadpool(lambda: len(discussions.list_threads()))
+    EVENT_BUS.publish("discussions_updated", {"count": count})
 
 
 @app.get("/api/board/discussions")
@@ -2221,7 +2268,7 @@ async def post_discussion(request: Request, payload: DiscussionPayload) -> JSONR
         timer_seconds=payload.timer_seconds,
         timer_label=payload.timer_label,
     )
-    _publish_discussions()
+    await _publish_discussions()
     return JSONResponse({"ok": True, "thread": thread})
 
 
@@ -2243,14 +2290,24 @@ async def post_reply(request: Request, thread_id: str, payload: ReplyPayload) ->
             "找不到該討論串",
             "The discussion thread was not found",
         )
-    _publish_discussions()
+    await _publish_discussions()
     return JSONResponse({"ok": True, "thread": thread})
 
 
 @app.post("/api/board/discussions/{thread_id}/resolve")
 async def post_resolve(request: Request, thread_id: str) -> JSONResponse:
     require_auth(request)
-    body = await request.json() if request.headers.get("content-length") else {}
+    try:
+        length = int(request.headers.get("content-length") or 0)
+    except ValueError:
+        length = 0
+    if length <= 0:
+        body = {}
+    else:
+        try:
+            body = await request.json()
+        except json.JSONDecodeError:
+            raise _bilingual_detail(400, "JSON 格式不正確", "The JSON body is invalid")
     status = "resolved" if (body or {}).get("status", "resolved") == "resolved" else "open"
     thread = await run_in_threadpool(discussions.set_status, thread_id, status)
     if thread is None:
@@ -2259,7 +2316,7 @@ async def post_resolve(request: Request, thread_id: str) -> JSONResponse:
             "找不到該討論串",
             "The discussion thread was not found",
         )
-    _publish_discussions()
+    await _publish_discussions()
     return JSONResponse({"ok": True, "thread": thread})
 
 
@@ -2267,7 +2324,9 @@ async def post_resolve(request: Request, thread_id: str) -> JSONResponse:
 async def post_react(request: Request, thread_id: str, payload: ReactionPayload) -> JSONResponse:
     require_auth(request)
     try:
-        thread = await run_in_threadpool(discussions.toggle_reaction, thread_id, payload.emoji)
+        thread = await run_in_threadpool(
+            discussions.toggle_reaction, thread_id, payload.emoji, payload.client_id
+        )
     except ValueError as exc:
         raise _bilingual_detail(
             400,
@@ -2280,21 +2339,30 @@ async def post_react(request: Request, thread_id: str, payload: ReactionPayload)
             "找不到該討論串",
             "The discussion thread was not found",
         )
-    _publish_discussions()
+    await _publish_discussions()
     return JSONResponse({"ok": True, "thread": thread})
 
 
 @app.post("/api/board/discussions/{thread_id}/vote")
 async def post_vote(request: Request, thread_id: str, payload: VotePayload) -> JSONResponse:
     require_auth(request)
-    thread = await run_in_threadpool(discussions.cast_vote, thread_id, payload.option)
+    try:
+        thread = await run_in_threadpool(
+            discussions.cast_vote, thread_id, payload.option, payload.client_id
+        )
+    except ValueError as exc:
+        raise _bilingual_detail(
+            400,
+            str(exc),
+            getattr(exc, "en", None) or str(exc),
+        )
     if thread is None:
         raise _bilingual_detail(
             404,
             "找不到該討論串",
             "The discussion thread was not found",
         )
-    _publish_discussions()
+    await _publish_discussions()
     return JSONResponse({"ok": True, "thread": thread})
 
 
@@ -2308,7 +2376,7 @@ async def remove_discussion(request: Request, thread_id: str) -> JSONResponse:
             "找不到該討論串",
             "The discussion thread was not found",
         )
-    _publish_discussions()
+    await _publish_discussions()
     return JSONResponse({"ok": True})
 
 
@@ -2625,7 +2693,7 @@ async def external_webhook(request: Request, payload: ExternalIssuePayload) -> J
         timer_seconds=None,
         timer_label="",
     )
-    _publish_discussions()
+    await _publish_discussions()
     return JSONResponse({"ok": True, "thread": thread})
 
 

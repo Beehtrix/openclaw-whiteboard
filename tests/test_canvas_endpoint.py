@@ -54,13 +54,16 @@ def _client(monkeypatch, tmp_path):
 
 def test_canvas_accepts_query_token(monkeypatch, tmp_path):
     with _client(monkeypatch, tmp_path) as client:
-        res = client.get("/canvas", params={"token": TOKEN})
-        assert res.status_code == 200, "/canvas?token= must work (the entry point listed in the SPEC)"
-        assert "成品" in res.text
+        res = client.get("/canvas", params={"token": TOKEN}, follow_redirects=False)
+        assert res.status_code == 302
         assert "wb_token" in res.cookies, "entering with a token must set the cookie"
         cookie = res.headers.get("set-cookie", "")
         assert "HttpOnly" in cookie
         assert "SameSite=strict" in cookie.replace("samesite", "SameSite")
+        page = client.get("/canvas", headers=AUTH)
+        assert page.status_code == 200
+        assert "成品" in page.text
+        assert "sandbox" in page.headers.get("content-security-policy", "")
 
 
 def test_canvas_rejects_wrong_token(monkeypatch, tmp_path):

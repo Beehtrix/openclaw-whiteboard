@@ -1185,20 +1185,33 @@ var API = {
 // (recomputing version/versionNonce); if they were part of the signature, the signature of the
 // server's original payload and that of the scene after restore would never be equal → the echo could never be detected.
 // Sort by id: element order must not affect the fingerprint.
-function sceneSignature(elements) {
+function sceneSignature(elements, appState) {
   try {
     var rows = (elements || []).map(function (el) {
       return [
         el.id, el.isDeleted ? 1 : 0,
         el.x || 0, el.y || 0, el.width || 0, el.height || 0,
-        el.angle || 0, el.text || ""
+        el.angle || 0, el.text || "",
+        el.strokeColor || "", el.backgroundColor || "",
+        el.fillStyle || "", el.strokeWidth || 0, el.strokeStyle || "",
+        el.opacity, el.locked ? 1 : 0, el.link || "",
+        el.fileId || "", el.index || "",
+        JSON.stringify(el.crop || null),
+        JSON.stringify(el.groupIds || []),
+        JSON.stringify(el.boundElements || []),
+        JSON.stringify(el.points || []),
+        JSON.stringify(el.startBinding || null),
+        JSON.stringify(el.endBinding || null)
       ];
     });
     rows.sort(function (a, b) {
       var ka = String(a[0] || ""), kb = String(b[0] || "");
       return ka < kb ? -1 : (ka > kb ? 1 : 0);
     });
-    return JSON.stringify(rows);
+    return JSON.stringify({
+      rows: rows,
+      background: (appState && appState.viewBackgroundColor) || ""
+    });
   } catch (err) {
     return null;
   }
@@ -1674,7 +1687,7 @@ function WhiteboardApp() {
     } catch (err) {
       // If restore fails, still load the original elements (a slightly misaligned layout is better than an entirely blank whiteboard)
     }
-    remoteSceneSig.current = sceneSignature(elements);
+    remoteSceneSig.current = sceneSignature(elements, data.appState);
     // The image files must be brought back as well:
     // image elements only store a fileId, the real content lives in the server-side file store → not bringing them back turns them into broken images.
     var serverFiles = data.files || {};
@@ -1931,7 +1944,7 @@ function WhiteboardApp() {
       return appState.selectedElementIds[id];
     });
     setSelectedIds(selected);
-    var sig = sceneSignature(elements);
+    var sig = sceneSignature(elements, appState);
     // The scene content changed → tell the minimap to redraw (no re-render when the content is unchanged)
     if (sig !== lastSceneSig.current) {
       lastSceneSig.current = sig;
@@ -1942,6 +1955,7 @@ function WhiteboardApp() {
     if (hydrating.current) {
       if (remoteSceneSig.current && sig === remoteSceneSig.current) {
         hydrating.current = false;
+        remoteSceneSig.current = null;
       }
       return;
     }

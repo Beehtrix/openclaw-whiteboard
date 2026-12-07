@@ -71,10 +71,13 @@ def write_json_atomic(path: Path, data) -> None:
         fh.write("\n")
         fh.flush()
         os.fsync(fh.fileno())
+    os.chmod(tmp, 0o600)
     os.replace(tmp, path)
 
 
 def rebuild_topology(state, selected_ids):
+    import server
+    return server.rebuild_topology(state, selected_ids)
     elements = [el for el in state.get("elements", []) if not el.get("isDeleted")]
     texts = container_text_map(elements)
     sections, nodes, connections = [], [], []
