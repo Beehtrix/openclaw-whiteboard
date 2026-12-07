@@ -1003,6 +1003,26 @@ function buildFixedEntries() {
 // if it were frozen at module load time, the labels would stay in the old language after switching.
 function fixedEntries() { return buildFixedEntries(); }
 
+// A stable per-browser client id.
+//
+// The server records who reacted and who voted (issue #28). Without a client
+// id every collaborator shares the "anonymous" identity, so the second click
+// cancels the first one and the counters can never exceed 1.
+var WB_CLIENT_ID = (function () {
+  var fallback = "c-" + Math.random().toString(36).slice(2) + "-" +
+    Date.now().toString(36);
+  try {
+    var KEY = "wb_client_id";
+    var existing = window.localStorage.getItem(KEY);
+    if (existing) { return existing; }
+    window.localStorage.setItem(KEY, fallback);
+  } catch (err) {
+    // Private mode / disabled storage: the id stays stable for this page
+    // load only.
+  }
+  return fallback;
+})();
+
 var API = {
   state: function () { return fetch("/api/board/state", { credentials: "same-origin" }).then(function (r) { return r.json(); }); },
   portalUrl: function () {
@@ -1178,31 +1198,50 @@ var API = {
 
 };
 
+// The semantic element fields, aligned with `boardio.CANONICAL_FIELDS` (the
+// backend fingerprint). A field that is missing here is a field whose change
+// is silently dropped (issue #19): e.g. only the fill colour was changed and
+// the frontend treated the scene as a remote echo → the change was never
+// written to the server and was lost on the next reload.
+//
+// `id` and `isDeleted` are handled separately, `crop` / `groupIds` /
+// `boundElements` / `points` / the bindings are appended below.
+var SCENE_SIG_FIELDS = [
+  "type", "x", "y", "width", "height", "angle", "scale",
+  "strokeColor", "backgroundColor", "fillStyle", "strokeWidth",
+  "strokeStyle", "roughness", "roundness", "opacity", "frameId",
+  "locked", "text", "originalText", "fontSize", "fontFamily",
+  "textAlign", "verticalAlign", "lineHeight", "containerId",
+  "autoResize", "link", "name", "status", "startArrowhead",
+  "endArrowhead", "elbowed", "fileId"
+];
+
 // Element signature: only the stable fields that affect content are taken, used to tell whether an onChange is merely an echo of the remote scene that was just applied.
 // Compare fingerprints rather than a time window: a time window fails when a background tab is throttled, causing the AI's scene to be written back verbatim by the frontend.
 //
 // Deliberately exclude version / versionNonce: Excalidraw mutates the elements during the restore stage
 // (recomputing version/versionNonce); if they were part of the signature, the signature of the
 // server's original payload and that of the scene after restore would never be equal → the echo could never be detected.
-// Sort by id: element order must not affect the fingerprint.
+// Sort by id: the element order must not affect the comparison of the content.
+// The z-order is captured separately (see `order`): Excalidraw renders the
+// array in order, so a reordering is a real change that must be synced.
 function sceneSignature(elements, appState) {
   try {
-    var rows = (elements || []).map(function (el) {
-      return [
-        el.id, el.isDeleted ? 1 : 0,
-        el.x || 0, el.y || 0, el.width || 0, el.height || 0,
-        el.angle || 0, el.text || "",
-        el.strokeColor || "", el.backgroundColor || "",
-        el.fillStyle || "", el.strokeWidth || 0, el.strokeStyle || "",
-        el.opacity, el.locked ? 1 : 0, el.link || "",
-        el.fileId || "", el.index || "",
-        JSON.stringify(el.crop || null),
-        JSON.stringify(el.groupIds || []),
-        JSON.stringify(el.boundElements || []),
-        JSON.stringify(el.points || []),
-        JSON.stringify(el.startBinding || null),
-        JSON.stringify(el.endBinding || null)
-      ];
+    var list = elements || [];
+    var order = list.map(function (el) { return String(el.id || ""); });
+    var rows = list.map(function (el) {
+      var row = [String(el.id || ""), el.isDeleted ? 1 : 0];
+      SCENE_SIG_FIELDS.forEach(function (field) {
+        var value = el[field];
+        row.push(JSON.stringify(value === undefined ? null : value));
+      });
+      row.push(JSON.stringify(el.crop || null));
+      row.push(JSON.stringify(el.groupIds || []));
+      row.push(JSON.stringify(el.boundElements || []));
+      row.push(JSON.stringify(el.points || []));
+      row.push(JSON.stringify(el.startBinding || null));
+      row.push(JSON.stringify(el.endBinding || null));
+      return row;
     });
     rows.sort(function (a, b) {
       var ka = String(a[0] || ""), kb = String(b[0] || "");
@@ -1210,6 +1249,7 @@ function sceneSignature(elements, appState) {
     });
     return JSON.stringify({
       rows: rows,
+      order: order,
       background: (appState && appState.viewBackgroundColor) || ""
     });
   } catch (err) {
@@ -2399,14 +2439,14 @@ function WhiteboardApp() {
   }, [loadDiscussions, flash]);
 
   var handleReact = useCallback(function (thread, emoji) {
-    API.discussionAction(thread.id, "react", { emoji: emoji }).then(function (res) {
+    API.discussionAction(thread.id, "react", { emoji: emoji, client_id: WB_CLIENT_ID }).then(function (res) {
       if (res.status >= 400) { flash(t("toast.reactFailed")); return; }
       loadDiscussions();
     });
   }, [loadDiscussions, flash]);
 
   var handleVote = useCallback(function (thread, option) {
-    API.discussionAction(thread.id, "vote", { option: option }).then(function (res) {
+    API.discussionAction(thread.id, "vote", { option: option, client_id: WB_CLIENT_ID }).then(function (res) {
       if (res.status >= 400) { flash(t("toast.voteFailed")); return; }
       loadDiscussions();
     });

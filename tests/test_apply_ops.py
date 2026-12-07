@@ -295,11 +295,26 @@ def test_existing_ops_still_work(monkeypatch, tmp_path):
 
 
 def test_delete_still_works(monkeypatch, tmp_path):
+    """The delete op leaves a tombstone (issue #20).
+
+    A hard delete removed the element from the array, which left the bound
+    text child (`st1_text`) orphaned on the board and let a stale browser tab
+    resurrect the deleted element during a conflict merge. The element is
+    therefore kept in the scene with `isDeleted = True` and a bumped version.
+    """
     _patch(monkeypatch, tmp_path)
     _seed(_sticky())
     apply_board.apply_spec({"operations": [{"op": "delete", "id": "st1"}]})
-    ids = {e["id"] for e in _state()["elements"]}
-    assert "st1" not in ids
+    elements = {e["id"]: e for e in _state()["elements"]}
+    # The deleted element stays in the scene as a tombstone
+    assert "st1" in elements
+    assert elements["st1"].get("isDeleted") is True
+    # The bound text child must be tombstoned as well (no orphan text)
+    assert "st1_text" in elements
+    assert elements["st1_text"].get("isDeleted") is True
+    # The tombstone must carry a bumped version so a stale client cannot
+    # overwrite it during the conflict merge
+    assert int(elements["st1"].get("version") or 0) >= 2
 
 
 def test_dry_run_does_not_write(monkeypatch, tmp_path):

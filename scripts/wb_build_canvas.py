@@ -764,16 +764,37 @@ def main() -> int:
         "{{CHAPTERS}}": "\n".join(chapters),
         "{{ROWS}}": "\n".join(rows),
     }
+    # The placeholder pattern must accept digits: `{{H1}}` is a real
+    # placeholder of the template. A pattern of `[A-Z_]+` silently skipped it
+    # and left the raw `{{H1}}` in the published deliverable (the checker
+    # then reported it as an unresolved placeholder).
+    PLACEHOLDER_RE = re.compile(r"\{\{[A-Z0-9_]+\}\}")
     for key in replacements:
         if key not in template:
             print("MISSING_PLACEHOLDER", key,
                   "(模板缺少佔位符 / template placeholder missing)")
             return 2
 
+    # The unresolved-placeholder check must look at the TEMPLATE, not at the
+    # rendered result:
+    #   * a placeholder that the template uses but that has no replacement is
+    #     a real defect (the deliverable would show the raw token);
+    #   * a `{{TOKEN}}` that appears inside the user's own board content is
+    #     NOT a defect - it is literal text and must stay untouched.
+    # Because the substitution is a single pass over the template, the content
+    # inserted by the replacements is never rescanned (issue #18).
+    unknown = sorted(
+        set(PLACEHOLDER_RE.findall(template)) - set(replacements)
+    )
+    if unknown:
+        print("UNRESOLVED", unknown,
+              "(仍有未替換佔位符 / unresolved placeholders)")
+        return 3
+
     def _fill(match: "re.Match[str]") -> str:
         return replacements.get(match.group(0), match.group(0))
 
-    template = re.sub(r"\{\{[A-Z_]+\}\}", _fill, template)
+    template = PLACEHOLDER_RE.sub(_fill, template)
     out_path = Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     tmp = out_path.with_name(out_path.name + ".tmp")

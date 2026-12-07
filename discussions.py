@@ -93,6 +93,7 @@ def _normalize_thread(thread: Dict[str, Any]) -> Dict[str, Any]:
         "status": "resolved" if thread.get("status") == "resolved" else "open",
         "mentions": [str(m)[:32] for m in (thread.get("mentions") or [])][:20],
         "reactions": {},
+        "reaction_users": {},
         "replies": [],
         "vote": None,
         "timer": None,
@@ -105,6 +106,19 @@ def _normalize_thread(thread: Dict[str, Any]) -> Dict[str, Any]:
                     out["reactions"][key] = max(0, int(val))
                 except (TypeError, ValueError):
                     continue
+    # The participants of the reactions must survive the normalization:
+    # otherwise the frontend cannot tell whether the own client already
+    # reacted, and every user shares the same "anonymous" state.
+    reaction_users = thread.get("reaction_users")
+    if isinstance(reaction_users, dict):
+        for key, val in reaction_users.items():
+            if key not in ALLOWED_REACTIONS:
+                continue
+            if isinstance(val, list):
+                users = [str(item)[:64] for item in val[:200]]
+                out["reaction_users"][key] = users
+                # The count must agree with the participants.
+                out["reactions"][key] = len(users)
     replies = thread.get("replies")
     if isinstance(replies, list):
         for reply in replies[-MAX_REPLIES:]:
@@ -130,6 +144,13 @@ def _normalize_thread(thread: Dict[str, Any]) -> Dict[str, Any]:
             "question": str(vote.get("question") or "")[:MAX_TITLE_LEN],
             "options": options,
             "counts": counts,
+            # The voters must survive as well: the frontend shows the own vote
+            # and lets the user change it.
+            "voters": {
+                str(actor)[:64]: str(choice)
+                for actor, choice in (vote.get("voters") or {}).items()
+                if str(choice) in options
+            },
         }
     timer = thread.get("timer")
     if isinstance(timer, dict) and timer.get("ends_at"):

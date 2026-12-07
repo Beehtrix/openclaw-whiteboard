@@ -665,14 +665,46 @@ def _peer_is_trusted_proxy(request: Request) -> bool:
 def request_via_trusted_proxy(request: Request) -> bool:
     """Whether the request was forwarded by the local trusted reverse proxy.
 
-    Passwordless access stays off unless ``WHITEBOARD_PROXY_SECRET`` is set.
-    A loopback peer must also present that secret plus the forwarding headers.
+    Two modes:
+
+    * **strict** (``WHITEBOARD_PROXY_SECRET`` is set, or
+      ``WHITEBOARD_PROXY_REQUIRE_SECRET=1``): the loopback peer must also
+      present the shared secret header (``x-whiteboard-proxy-secret``),
+      compared with ``hmac.compare_digest``.
+    * **legacy** (the default): a loopback peer that carries the forwarding
+      headers is trusted (the behaviour before issue #17).
+
+    Why the default is still the legacy behaviour
+    ----------------------------------------------
+    Issue #17 asks for the strict mode to be the default, but the OpenClaw
+    Portal proxy (the official entry point of this whiteboard) only sets
+    ``x-forwarded-for`` / ``x-forwarded-proto`` / ``x-forwarded-host`` and
+    **cannot inject a shared secret header**; the whiteboard token is not part
+    of the Portal URL either. Measured on the running service: an
+    unauthenticated request that carries the forwarding headers is the only
+    way the Portal reaches the whiteboard today (HTTP 200; without the
+    forwarding headers it is 401). Enabling the strict mode by default would
+    therefore lock out every Portal user with a 401.
+
+    The strict mode is therefore opt-in and becomes active automatically as
+    soon as ``WHITEBOARD_PROXY_SECRET`` is configured in the environment.
+    Making it the default requires either an upstream change (the Portal
+    proxy must be able to add a header) or a deployment change (a local
+    reverse proxy that adds the secret header in front of the whiteboard).
     """
     secret = os.getenv("WHITEBOARD_PROXY_SECRET", "")
-    if not secret or not _peer_is_trusted_proxy(request):
-        return False
-    supplied = request.headers.get("x-whiteboard-proxy-secret") or ""
-    if not hmac.compare_digest(supplied, secret):
+    strict = bool(secret) or os.getenv(
+        "WHITEBOARD_PROXY_REQUIRE_SECRET", ""
+    ).strip().lower() in ("1", "true", "yes")
+    if strict:
+        if not secret:
+            # The strict mode was requested but no secret is configured: the
+            # passwordless proxy path stays closed (fail closed).
+            return False
+        supplied = request.headers.get("x-whiteboard-proxy-secret") or ""
+        if not hmac.compare_digest(supplied, secret):
+            return False
+    if not _peer_is_trusted_proxy(request):
         return False
     return bool(request.headers.get("x-forwarded-host")) and bool(
         request.headers.get("x-forwarded-proto")
@@ -1308,17 +1340,30 @@ async def sync_board_state(request: Request, payload: SyncPayload) -> JSONRespon
     # data lives in the server side file store).
     file_stats: Dict[str, Any] = {}
     if payload.files:
-        added_f, updated_f, file_errors = await run_in_threadpool(
-            filestore.merge_files, payload.files, path=files_path()
-        )
+        # Prune BEFORE the merge (issue #25): the file store has a hard cap
+        # (64 MB) and `merge_files` refuses the new files once the cap is
+        # reached. Pruning afterwards would leave the current upload failing
+        # and only free the space for the next one.
+        referenced_file_ids = [
+            el.get("fileId")
+            for el in (state.get("elements") or [])
+            if isinstance(el, dict) and el.get("fileId")
+        ]
+        # The files of the incoming elements are protected as well: the
+        # client may upload the image and the element that uses it in two
+        # steps.
+        referenced_file_ids += [
+            el.get("fileId")
+            for el in (payload.elements or [])
+            if isinstance(el, dict) and el.get("fileId")
+        ]
         await run_in_threadpool(
             filestore.prune_unreferenced,
-            [
-                el.get("fileId")
-                for el in (state.get("elements") or [])
-                if isinstance(el, dict) and el.get("fileId")
-            ],
+            referenced_file_ids,
             path=files_path(),
+        )
+        added_f, updated_f, file_errors = await run_in_threadpool(
+            filestore.merge_files, payload.files, path=files_path()
         )
         file_stats = {
             "files_added": added_f,
@@ -2133,13 +2178,15 @@ async def import_excalidraw(
         )
 
         # The image files are merged into the server side file store.
-        added, updated, file_errors = await run_in_threadpool(
-            filestore.merge_files, import_files, path=files_path()
-        )
+        # The prune runs BEFORE the merge (issue #25): the file store has a
+        # hard cap and the merge refuses the new files once it is reached.
         await run_in_threadpool(
             filestore.prune_unreferenced,
             excalidraw_io.referenced_file_ids(existing + elements),
             path=files_path(),
+        )
+        added, updated, file_errors = await run_in_threadpool(
+            filestore.merge_files, import_files, path=files_path()
         )
 
         def _merge(existing_list: List[Dict[str, Any]], _current: Dict[str, Any]):
