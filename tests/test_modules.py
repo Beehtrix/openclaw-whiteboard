@@ -103,12 +103,20 @@ def test_template_normalizes_into_renderable_elements():
         assert el.get("lineHeight") == 1.25
 
 
-def test_flowchart_starts_and_ends_with_ellipse():
-    els = templates.build_template("flowchart", 0, 0)
-    ellipses = [e for e in els if e.get("type") == "ellipse"]
-    assert len(ellipses) == 2, "the start and the end of the flowchart must be ellipses"
-    diamonds = [e for e in els if e.get("type") == "diamond"]
-    assert diamonds, "the decision node of the flowchart must be a diamond"
+def test_flowchart_uses_native_shapes_and_keeps_decision_bindings():
+    els = server.normalize_elements(templates.build_template("flowchart", 0, 0))
+    boxes = [el for el in els if el["type"] not in ("text", "arrow")]
+    assert [el["type"] for el in boxes] == [
+        "ellipse", "rectangle", "diamond", "rectangle", "ellipse",
+    ]
+    decision = boxes[2]
+    assert decision["roundness"] is None
+    label = next(el for el in els if el.get("containerId") == decision["id"])
+    assert label["text"] == "判斷？"
+    assert {"id": label["id"], "type": "text"} in decision["boundElements"]
+    edges = [el for el in els if el["type"] == "arrow"]
+    assert edges[1]["endBinding"]["elementId"] == decision["id"]
+    assert edges[2]["startBinding"]["elementId"] == decision["id"]
 
 
 # ================== Module 5: Markdown -> elements ==================
