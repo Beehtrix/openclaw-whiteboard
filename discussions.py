@@ -93,6 +93,7 @@ def _normalize_thread(thread: Dict[str, Any]) -> Dict[str, Any]:
         "status": "resolved" if thread.get("status") == "resolved" else "open",
         "mentions": [str(m)[:32] for m in (thread.get("mentions") or [])][:20],
         "reactions": {},
+        "reaction_users": {},
         "replies": [],
         "vote": None,
         "timer": None,
@@ -105,6 +106,19 @@ def _normalize_thread(thread: Dict[str, Any]) -> Dict[str, Any]:
                     out["reactions"][key] = max(0, int(val))
                 except (TypeError, ValueError):
                     continue
+    # The participants of the reactions must survive the normalization:
+    # otherwise the frontend cannot tell whether the own client already
+    # reacted, and every user shares the same "anonymous" state.
+    reaction_users = thread.get("reaction_users")
+    if isinstance(reaction_users, dict):
+        for key, val in reaction_users.items():
+            if key not in ALLOWED_REACTIONS:
+                continue
+            if isinstance(val, list):
+                users = [str(item)[:64] for item in val[:200]]
+                out["reaction_users"][key] = users
+                # The count must agree with the participants.
+                out["reactions"][key] = len(users)
     replies = thread.get("replies")
     if isinstance(replies, list):
         for reply in replies[-MAX_REPLIES:]:
@@ -130,6 +144,13 @@ def _normalize_thread(thread: Dict[str, Any]) -> Dict[str, Any]:
             "question": str(vote.get("question") or "")[:MAX_TITLE_LEN],
             "options": options,
             "counts": counts,
+            # The voters must survive as well: the frontend shows the own vote
+            # and lets the user change it.
+            "voters": {
+                str(actor)[:64]: str(choice)
+                for actor, choice in (vote.get("voters") or {}).items()
+                if str(choice) in options
+            },
         }
     timer = thread.get("timer")
     if isinstance(timer, dict) and timer.get("ends_at"):
@@ -208,6 +229,10 @@ def create_thread(
     return _decorate(_normalize_thread(thread))
 
 
+class _NoChange(Exception):
+    """The mutation decided not to persist a new revision."""
+
+
 def _mutate(thread_id: str, fn) -> Optional[Dict[str, Any]]:
     """Apply the modification function inside the lock; returns None when the
     thread was not found."""
@@ -217,7 +242,10 @@ def _mutate(thread_id: str, fn) -> Optional[Dict[str, Any]]:
         updated: Optional[Dict[str, Any]] = None
         for t in threads:
             if t.get("id") == thread_id:
-                fn(t)
+                try:
+                    fn(t)
+                except _NoChange:
+                    return _decorate(_normalize_thread(t))
                 updated = t
                 break
         if updated is None:
@@ -256,31 +284,57 @@ def set_status(thread_id: str, status: str) -> Optional[Dict[str, Any]]:
     return _mutate(thread_id, _apply)
 
 
-def toggle_reaction(thread_id: str, emoji: str) -> Optional[Dict[str, Any]]:
+def toggle_reaction(
+    thread_id: str, emoji: str, client_id: str = "anonymous"
+) -> Optional[Dict[str, Any]]:
     if emoji not in ALLOWED_REACTIONS:
         err = ValueError(f"不支援的表情：{emoji}")
         err.en = f"The emoji is not supported: {emoji}"
         raise err
+    actor = (client_id or "anonymous")[:64]
 
     def _apply(t: Dict[str, Any]) -> None:
         reactions = t.setdefault("reactions", {})
-        count = int(reactions.get(emoji) or 0)
-        reactions[emoji] = 0 if count > 0 else 1
+        users_by_emoji = t.setdefault("reaction_users", {})
+        users = [str(item) for item in (users_by_emoji.get(emoji) or [])]
+        if actor in users:
+            users = [item for item in users if item != actor]
+        else:
+            users.append(actor)
+        users_by_emoji[emoji] = users
+        reactions[emoji] = len(users)
         t["reactions"] = reactions
+        t["reaction_users"] = users_by_emoji
 
     return _mutate(thread_id, _apply)
 
 
-def cast_vote(thread_id: str, option: str) -> Optional[Dict[str, Any]]:
+def cast_vote(
+    thread_id: str, option: str, client_id: str = "anonymous"
+) -> Optional[Dict[str, Any]]:
+    actor = (client_id or "anonymous")[:64]
+
     def _apply(t: Dict[str, Any]) -> None:
         vote = t.get("vote")
         if not isinstance(vote, dict):
-            return
+            err = ValueError("這個討論串沒有投票")
+            err.en = "This thread has no vote"
+            raise err
         options = vote.get("options") or []
         if option not in options:
-            return
+            err = ValueError("投票選項不存在")
+            err.en = "The vote option does not exist"
+            raise err
+        voters = vote.setdefault("voters", {})
+        if voters.get(actor) == option:
+            raise _NoChange
+        previous = voters.get(actor)
         counts = vote.setdefault("counts", {})
+        if previous in counts:
+            counts[previous] = max(0, int(counts.get(previous) or 0) - 1)
+        voters[actor] = option
         counts[option] = int(counts.get(option) or 0) + 1
+        vote["voters"] = voters
         vote["counts"] = counts
         t["vote"] = vote
 

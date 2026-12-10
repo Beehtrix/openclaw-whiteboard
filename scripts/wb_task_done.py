@@ -23,6 +23,7 @@ with open(tmp, "w", encoding="utf-8") as fh:
     fh.write("\n")
     fh.flush()
     os.fsync(fh.fileno())
+os.chmod(tmp, 0o600)
 os.replace(tmp, OUT)
 print("=== 回報任務完成 (report the task as done) ===")
 print("TASK_DONE", task_id, status)

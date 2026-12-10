@@ -20,12 +20,17 @@ sys.path.insert(0, str(PROJECT))
 
 os.environ.setdefault("WHITEBOARD_TOKEN", "unit-test-token")
 os.environ.setdefault("OPENCLAW_HOOKS_TOKEN", "unit-test-hook-token")
+os.environ.setdefault("WHITEBOARD_PROXY_SECRET", "unit-test-proxy-secret")
 
 import server  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
 AUTH = {"Authorization": "Bearer unit-test-token"}
-PROXY_HEADERS = {"x-forwarded-host": "example-host.ts.net", "x-forwarded-proto": "https"}
+PROXY_HEADERS = {
+    "x-forwarded-host": "example-host.ts.net",
+    "x-forwarded-proto": "https",
+    "x-whiteboard-proxy-secret": "unit-test-proxy-secret",
+}
 
 
 def _patch_paths(monkeypatch, tmp_path):

@@ -107,7 +107,7 @@ def test_flowchart_starts_and_ends_with_ellipse():
     els = templates.build_template("flowchart", 0, 0)
     ellipses = [e for e in els if e.get("type") == "ellipse"]
     assert len(ellipses) == 2, "the start and the end of the flowchart must be ellipses"
-    diamonds = [e for e in els if e.get("type") == "rectangle" and e.get("roundness") is None]
+    diamonds = [e for e in els if e.get("type") == "diamond"]
     assert diamonds, "the decision node of the flowchart must be a diamond"
 
 

@@ -76,7 +76,7 @@ STRINGS = {
         "type_kind_rectangle": "矩形說明",
         "type_kind_text": "文字標籤",
         "type_kind_diamond": "菱形",
-        "type_kind_ellipse": "橢圝",
+        "type_kind_ellipse": "橢圓",
         "type_kind_node": "節點",
         "node_body_step": "白板%s「%s」，位於%s的第 %d 順位。",
         "node_body_plain": "白板%s「%s」，位於%s。",
@@ -288,6 +288,11 @@ def localize_template_text(text: str, t: dict, element_id: str) -> str:
     return text
 
 HEX_RE = re.compile(r"^#[0-9a-fA-F]{3,8}$")
+
+
+def css_ident(value) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9_-]", "-", str(value or "item"))
+    return cleaned or "item"
 
 
 def esc(value) -> str:
@@ -524,7 +529,7 @@ def card_html(node, step, group_label, section_key, chapter_key, by_id, t) -> st
         '</li>'
     ) % (
         nid, esc(section_key), esc(chapter_key), esc(node.get("type")),
-        esc(search_blob(node, group_label, t)), nid,
+        esc(search_blob(node, group_label, t)), css_ident(node.get("id")),
         esc(step_label), esc(node_title(node, t)), kind, esc(group_label),
         esc(node_body(node, group_label, step, t)), meta_html,
     )
@@ -549,7 +554,7 @@ def row_html(node, step, group_label, section_key, chapter_key, t) -> str:
         '</tr>'
     ) % (
         nid, esc(section_key), esc(chapter_key), esc(node.get("type")),
-        esc(search_blob(node, group_label, t)), nid,
+        esc(search_blob(node, group_label, t)), css_ident(node.get("id")),
         t["th_node"], name_cell,
         t["th_type"], esc(node_kind(node, t)),
         t["th_section"], esc(group_label),
@@ -759,17 +764,37 @@ def main() -> int:
         "{{CHAPTERS}}": "\n".join(chapters),
         "{{ROWS}}": "\n".join(rows),
     }
-    for key, value in replacements.items():
+    # The placeholder pattern must accept digits: `{{H1}}` is a real
+    # placeholder of the template. A pattern of `[A-Z_]+` silently skipped it
+    # and left the raw `{{H1}}` in the published deliverable (the checker
+    # then reported it as an unresolved placeholder).
+    PLACEHOLDER_RE = re.compile(r"\{\{[A-Z0-9_]+\}\}")
+    for key in replacements:
         if key not in template:
             print("MISSING_PLACEHOLDER", key,
                   "(模板缺少佔位符 / template placeholder missing)")
             return 2
-        template = template.replace(key, value)
-    leftover = re.findall(r"\{\{[A-Z_]+\}\}", template)
-    if leftover:
-        print("UNRESOLVED", sorted(set(leftover)),
+
+    # The unresolved-placeholder check must look at the TEMPLATE, not at the
+    # rendered result:
+    #   * a placeholder that the template uses but that has no replacement is
+    #     a real defect (the deliverable would show the raw token);
+    #   * a `{{TOKEN}}` that appears inside the user's own board content is
+    #     NOT a defect - it is literal text and must stay untouched.
+    # Because the substitution is a single pass over the template, the content
+    # inserted by the replacements is never rescanned (issue #18).
+    unknown = sorted(
+        set(PLACEHOLDER_RE.findall(template)) - set(replacements)
+    )
+    if unknown:
+        print("UNRESOLVED", unknown,
               "(仍有未替換佔位符 / unresolved placeholders)")
         return 3
+
+    def _fill(match: "re.Match[str]") -> str:
+        return replacements.get(match.group(0), match.group(0))
+
+    template = PLACEHOLDER_RE.sub(_fill, template)
     out_path = Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     tmp = out_path.with_name(out_path.name + ".tmp")
@@ -777,6 +802,7 @@ def main() -> int:
         fh.write(template)
         fh.flush()
         os.fsync(fh.fileno())
+    os.chmod(tmp, 0o600)
     os.replace(tmp, out_path)
     print("PUBLISHED", out_path, "(已輸出 / published)")
     print("BYTES", len(template.encode("utf-8")), "(位元組數 / byte count)")

@@ -509,18 +509,38 @@ def apply_spec(spec: Dict[str, Any], dry_run: bool = False) -> Dict[str, Any]:
         )
 
     new_elements = build_elements(ops, existing, current_elements)
+    now_ms = int(time.time() * 1000)
+    for el in new_elements:
+        prev = existing.get(el.get("id"))
+        base_version = int(prev.get("version") or 0) if isinstance(prev, dict) else 0
+        el["version"] = base_version + 1
+        el["updated"] = now_ms
 
     delete_ids = {op["id"] for op in ops if (op.get("op") or "").lower() == "delete"}
     replaced_ids = {el["id"] for el in new_elements}
 
+    def _removed(el: Dict[str, Any]) -> bool:
+        eid = str(el.get("id") or "")
+        container = str(el.get("containerId") or "")
+        if eid in delete_ids or container in delete_ids:
+            return True
+        return any(eid.startswith(str(parent) + "_") for parent in delete_ids)
+
     def _merge(
         existing_list: List[Dict[str, Any]], _current: Dict[str, Any]
     ) -> List[Dict[str, Any]]:
-        kept = [
-            el
-            for el in existing_list
-            if el.get("id") not in delete_ids and el.get("id") not in replaced_ids
-        ]
+        kept: List[Dict[str, Any]] = []
+        for el in existing_list:
+            if el.get("id") in replaced_ids:
+                continue
+            if _removed(el):
+                tomb = dict(el)
+                tomb["isDeleted"] = True
+                tomb["version"] = int(tomb.get("version") or 0) + 1
+                tomb["updated"] = now_ms
+                kept.append(tomb)
+            else:
+                kept.append(el)
         return _reorder_highlights(kept + new_elements)
 
     if dry_run:
@@ -537,11 +557,20 @@ def apply_spec(spec: Dict[str, Any], dry_run: bool = False) -> Dict[str, Any]:
 
     # "Read -> compare -> write" happens inside the cross-process lock
     # (the very same code path as the server)
-    new_state = boardio.write_state(
-        base_revision=base,
-        merge=_merge,
-        path=state_path,
-    )
+    try:
+        new_state = boardio.write_state(
+            base_revision=base,
+            merge=_merge,
+            path=state_path,
+        )
+    except boardio.RevisionConflict as exc:
+        raise BilingualError(
+            "revision 不符：目前 %s。請重新讀取 board_topology.json 後再產生 spec。"
+            % exc.current_revision,
+            "revision mismatch: the current revision is %s. Re-read "
+            "board_topology.json and regenerate the spec."
+            % exc.current_revision,
+        ) from None
 
     server.rebuild_topology(new_state, [])
     server.take_snapshot()

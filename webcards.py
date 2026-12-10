@@ -340,27 +340,24 @@ async def fetch_link_card(url: str) -> Dict[str, Any]:
                 image_data_url = None
                 image_mime = None
 
-    parsed = urlsplit(final_url)
-    youtube_id = detect_youtube(final_url)
-    if youtube_id:
-        # YouTube: the title and the thumbnail are both determined by the
-        # video id, they do not depend on the HTML of the page
-        thumb_url = f"https://img.youtube.com/vi/{youtube_id}/hqdefault.jpg"
-        try:
-            img_bytes, _img_type, _ = await _fetch_follow(client, thumb_url, MAX_IMAGE_BYTES)
-            image_mime = "image/jpeg" if img_bytes[:3] == b"\xff\xd8\xff" else None
-            if image_mime:
-                import base64
-                image_data_url = (
-                    f"data:{image_mime};base64,"
-                    + base64.b64encode(img_bytes).decode("ascii")
+        parsed = urlsplit(final_url)
+        youtube_id = detect_youtube(final_url)
+        if youtube_id:
+            thumb_url = f"https://img.youtube.com/vi/{youtube_id}/hqdefault.jpg"
+            try:
+                img_bytes, _img_type, _ = await _fetch_follow(
+                    client, thumb_url, MAX_IMAGE_BYTES
                 )
-        except Exception:  # noqa: BLE001
-            image_data_url = None
-            image_mime = None
-        # Persisted board content: the stored value stays Traditional Chinese;
-        # the display layer localises it.
-        meta["title"] = meta.get("title") or f"YouTube 影片 {youtube_id}"
+                if img_bytes[:3] == b"\xff\xd8\xff":
+                    import base64
+                    image_mime = "image/jpeg"
+                    image_data_url = (
+                        f"data:{image_mime};base64,"
+                        + base64.b64encode(img_bytes).decode("ascii")
+                    )
+            except Exception:  # noqa: BLE001
+                pass
+            meta["title"] = meta.get("title") or f"YouTube 影片 {youtube_id}"
     return {
         "url": safe.url,
         "final_url": final_url,

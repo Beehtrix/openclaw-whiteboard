@@ -187,7 +187,15 @@ def prune_unreferenced(
                 created_ts = 0.0
             # The file is only pruned when the created field is missing or the
             # file is old enough; the too new ones are left alone
-            if created_ts and (now - created_ts) < min_age_seconds:
+            if not created_ts:
+                # The age cannot be determined (no created field): the file is
+                # treated as NEW and is never pruned. `merge_files` writes
+                # `created: 0` when the client does not send one, and a file
+                # that was just uploaded but is not referenced by an element
+                # yet (the client uploads the file and the element in two
+                # steps) would be deleted right away → a broken image.
+                continue
+            if (now - created_ts) < min_age_seconds:
                 continue
             stale.append(key)
         for key in stale:

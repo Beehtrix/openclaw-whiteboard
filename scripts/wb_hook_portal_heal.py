@@ -60,7 +60,10 @@ def hook_token() -> str:
             line = line.strip()
             if line.startswith("OPENCLAW_HOOKS_TOKEN="):
                 return line.split("=", 1)[1].strip().strip(chr(34)).strip(chr(39))
-    cfg = json.loads(pathlib.Path.home() / ".openclaw" / "openclaw.json".read_text())
+    cfg_path = pathlib.Path.home() / ".openclaw" / "openclaw.json"
+    if not cfg_path.exists():
+        return ""
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
     tok = cfg.get("hooks", {}).get("token")
     if isinstance(tok, dict):
         return os.environ.get(tok.get("id") or "") or ""
@@ -143,7 +146,7 @@ def main() -> int:
     if args.dry_run:
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 0
-    res = post("/hooks/whiteboard", payload, tok)
+    res = post("/hooks/agent", payload, tok)
     print("status:", res["status"])
     body = res["body"]
     if isinstance(body, dict):
